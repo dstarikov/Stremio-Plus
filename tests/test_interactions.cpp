@@ -561,11 +561,112 @@ struct AppProtocolTest {
         app.on_button(Btn::Up); app.on_button(Btn::Circle); app.on_button(Btn::Circle);
         expect(!app.watching_ && !app.menu_visible, "Circle exits playback only after controls are already hidden");
     }
+    static void detail_library(App& app) {
+        app.addons_.clear();
+        app.addons_.push_back(addon("meta", "Meta", json::array({"meta"})));
+        app.addons_.push_back(addon("torrentio", "Torrentio"));
+        const json meta = {
+            {"id", "series:detail-lib"}, {"type", "series"}, {"name", "Detail Library Series"},
+            {"poster", "https://art.test/detail-lib-meta.jpg"},
+            {"background", "https://art.test/detail-lib-bg.jpg"},
+            {"logo", "https://art.test/detail-lib-logo.png"},
+            {"videos", json::array({{{"id", "series:detail-lib:1:1"}, {"title", "Pilot"}, {"season", 1}, {"episode", 1}}})}
+        };
+        resource_reply("https://sources.test/meta/", {{"meta", meta}}, true);
+        Item bare;
+        bare.id = "series:detail-lib";
+        bare.name = "Detail Library Series";
+        bare.type = "series";
+        app.detail_open(bare);
+        idle(app);
+        expect(app.view == "detail" && app.d_zone == "episodes" && !app.d_in_library && !app.d_library_focus,
+               "detail_open initializes d_in_library and clears d_library_focus");
+        app.d_item_.type.clear();
+        app.detail_apply_meta();
+        expect(app.d_item_.type == "series", "detail_apply_meta backfills empty d_item_.type");
+
+        app.on_button(Btn::Up);
+        expect(app.d_library_focus, "Up from episodes focuses the detail library button");
+        const int ep_before = app.d_episode_sel, season_before = app.d_season_sel;
+        app.on_button(Btn::Up); app.on_button(Btn::Left); app.on_button(Btn::Right);
+        app.on_button(Btn::L1); app.on_button(Btn::R1);
+        expect(app.d_library_focus && app.d_episode_sel == ep_before && app.d_season_sel == season_before,
+               "Up/Left/Right/L1/R1 are no-ops while detail library button is focused");
+
+        auto add_req = write_reply(true, true);
+        app.on_button(Btn::Cross);
+        idle(app);
+        expect(app.d_in_library && app.in_library("series:detail-lib"),
+               "Cross on focused detail library button adds item to library");
+        expect(add_req->payload[0]["_id"] == "series:detail-lib" &&
+               add_req->payload[0]["type"] == "series" &&
+               add_req->payload[0]["poster"] == "https://art.test/detail-lib-meta.jpg" &&
+               add_req->payload[0]["removed"] == false && add_req->payload[0]["temp"] == false,
+               "detail library add sends enriched metadata payload");
+
+        app.on_button(Btn::Circle);
+        expect(!app.d_library_focus && app.view == "detail",
+               "Circle exits detail library focus without closing detail view");
+        app.on_button(Btn::Up);
+        expect(app.d_library_focus, "Up re-enters detail library focus");
+        app.on_button(Btn::Down);
+        expect(!app.d_library_focus && app.d_zone == "episodes",
+               "Down exits detail library focus back to episodes");
+
+        resource_reply("https://sources.test/torrentio/",
+                       {{"streams", json::array({stream("Stream 1", "s1"), stream("Stream 2", "s2")})}}, true);
+        app.on_button(Btn::Cross);
+        idle(app);
+        expect(app.d_zone == "streams" && !app.d_library_focus && app.d_streams.size() == 2,
+               "entering streams clears detail library focus");
+        app.on_button(Btn::Down);
+        expect(app.d_stream_sel == 1 && !app.d_library_focus, "Down moves to second stream");
+        app.on_button(Btn::Up);
+        expect(app.d_stream_sel == 0 && !app.d_library_focus, "Up from second stream returns to first stream");
+        app.on_button(Btn::Up);
+        expect(app.d_library_focus && app.d_stream_sel == 0,
+               "Up from first stream focuses detail library button");
+
+        write_reply(true, true);
+        app.on_button(Btn::Cross);
+        idle(app);
+        expect(!app.d_in_library && !app.in_library("series:detail-lib"),
+               "Cross on focused detail library button in streams removes item from library");
+
+        auto fail_add = write_reply(false);
+        app.on_button(Btn::Cross);
+        expect(app.d_in_library, "optimistic detail library add updates d_in_library immediately");
+        fail_add->release();
+        idle(app);
+        expect(!app.d_in_library && !app.in_library("series:detail-lib"),
+               "failed detail library write rolls back d_in_library");
+        app.on_button(Btn::Down);
+        expect(!app.d_library_focus && app.d_zone == "streams",
+               "Down exits detail library focus back to streams");
+
+        app.library_loaded_ = false;
+        app.library_.clear();
+        app.d_in_library = false;
+        auto late_lib = reply({true, json::array({library_item(media("series:detail-lib", "series"))}), {}}, true);
+        { std::lock_guard<std::mutex> lock(boundary_mutex); reads.push_back(late_lib); }
+        app.load_library();
+        idle(app);
+        expect(app.d_in_library && app.in_library("series:detail-lib"),
+               "late load_library syncs d_in_library in detail view");
+
+        app.d_streams.clear();
+        app.d_pick_res = false;
+        app.on_button(Btn::Up);
+        expect(app.d_library_focus, "Up in empty streams view focuses detail library button");
+        app.on_button(Btn::Down);
+        expect(!app.d_library_focus, "Down in empty streams view exits detail library focus");
+    }
     static void run(const std::string& directory) {
         App app; prepare(app, directory);
         try {
             initial_library_load(app); cover_routes(app); progress_separation(app); failures_and_accounts(app);
-            series(app); complete_series_metadata(app); provider_sources(app); usable_sources_only(app); player(app); idle(app);
+            series(app); complete_series_metadata(app); provider_sources(app); usable_sources_only(app); player(app);
+            detail_library(app); idle(app);
             expect(unexpected_http == 0, "all interaction regressions performed zero real HTTP requests");
         } catch (...) {
             for (auto& value : all_replies) value->release();

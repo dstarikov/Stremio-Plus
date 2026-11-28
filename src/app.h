@@ -253,6 +253,7 @@ public:
 	std::string d_background, d_logo, d_name, d_runtime, d_year, d_imdb, d_genres, d_cast, d_directors,
 	    d_description, d_resume;
 	bool d_series = false;
+	bool d_in_library = false, d_library_focus = false;
 	std::string d_zone = "streams", d_season_label;
 	std::vector<UiEpisode> d_episodes;
 	int d_episode_sel = 0;
@@ -428,6 +429,7 @@ private:
 	void detail_refresh_streams();
 	void detail_select_source(int index);
 	void detail_button(Btn b);
+	void detail_toggle_library();
 	void detail_close();
 	void detail_update_resume();
 	void play_stream(const Stream& st, bool transcode);

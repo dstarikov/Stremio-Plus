@@ -606,6 +606,7 @@ struct HomeUi::Impl {
     ui::Form settings;
     ui::TabBar season;
     ui::Carousel episodes;
+    ui::PushButton detail_library;
     ui::TabBar sources;
     ui::ListView streams, choices, audio, subtitles, downloads, directories;
     ui::Carousel download_wheel;
@@ -680,6 +681,18 @@ struct HomeUi::Impl {
         search.set_bounds({1180, 183, 644, 64});
         search.icon = [](Canvas& canvas, const Rect& box, Color ink, float) {
             icon(canvas, box, 5, ink);
+        };
+
+        detail_library.style.role = ui::ButtonRole::secondary;
+        detail_library.style.justify = ui::ButtonJustify::center;
+        detail_library.style.icon_size = 22;
+        detail_library.style.gap = 12;
+        detail_library.style.text_size = 22;
+        detail_library.style.padding = 20;
+        detail_library.style.rumble = 0;
+        detail_library.set_bounds({kRight - 420, 200, 420, 56});
+        detail_library.icon = [](Canvas& canvas, const Rect& box, Color ink, float) {
+            icon(canvas, box, 14, ink);
         };
 
         grid.style.card.art_aspect = 2.0f / 3.0f;
@@ -1239,6 +1252,7 @@ struct HomeUi::Impl {
         component_theme(filters, reduced);
         component_theme(settings, reduced);
         component_theme(season, reduced);
+        component_theme(detail_library, reduced);
         component_theme(sources, reduced);
         component_theme(episodes, reduced);
         component_theme(streams, reduced);
@@ -1858,8 +1872,16 @@ struct HomeUi::Impl {
             episodes.set_items(std::move(ep));
             episodes.enter();
         }
+        const bool library_focused = app.d_library_focus && !modal(app);
+        detail_library.label = app.d_in_library
+            ? tr("Rimuovi dalla libreria", "Remove from library")
+            : tr("Aggiungi alla libreria", "Add to library");
+        detail_library.style.role = app.d_in_library ? ui::ButtonRole::primary : ui::ButtonRole::secondary;
+        detail_library.glyph = library_focused ? ui::Button::cross : ui::Button::none;
+        detail_library.set_active(library_focused);
+
         episodes.set_focus(app.d_episode_sel, episode_changed);
-        episodes.set_active(app.d_zone != "streams" && !modal(app));
+        episodes.set_active(app.d_zone != "streams" && !app.d_library_focus && !modal(app));
         bool season_changed = season.tabs().size() != app.d_seasons.size();
         if (!season_changed) for (std::size_t i = 0; i < app.d_seasons.size(); ++i)
             if (season.tabs()[i].label != translated(app.d_seasons[i].value)) season_changed = true;
@@ -1887,8 +1909,8 @@ struct HomeUi::Impl {
         }
         sync_list(streams, streams_stamp, std::move(list));
         streams.set_focus(app.d_stream_sel, false);
-        streams.set_active(app.d_zone == "streams" && !modal(app));
-        streams.style.highlight.kind = app.d_zone == "streams" && !modal(app)
+        streams.set_active(app.d_zone == "streams" && !app.d_library_focus && !modal(app));
+        streams.style.highlight.kind = app.d_zone == "streams" && !app.d_library_focus && !modal(app)
                                      ? ui::HighlightKind::ring : ui::HighlightKind::none;
         const Rect stream_rect = app.d_series ? Rect{kLeft, 548, kWidth, 410}
                                               : Rect{1016, 410, 808, 546};
@@ -2240,7 +2262,7 @@ struct HomeUi::Impl {
         grid.update(dt); addon_grid.update(dt); settings.update(dt); downloads.update(dt);
         download_wheel.update(dt); download_seasons.update(dt); download_panel_transition.update(dt);
         directories.update(dt); directory_path.update(dt); directory_spinner.update(dt); directory_move.update(dt);
-        season.update(dt); sources.update(dt); episodes.update(dt); streams.update(dt);
+        season.update(dt); detail_library.update(dt); sources.update(dt); episodes.update(dt); streams.update(dt);
         choices.update(dt); audio.update(dt); subtitles.update(dt);
         track_tabs.update(dt); subtitle_delay.update(dt); media.update(dt);
         work.update(dt); launch_work.update(dt); spinner.update(dt); launch_spinner.update(dt);
@@ -2409,22 +2431,26 @@ struct HomeUi::Impl {
         if (app.zone == "nav") app.zone = "content";
 
         if (app.view == "detail") {
-            if (app.d_zone == "streams" && input_frame.is_pressed(Action::north) && !app.d_streams.empty()) {
-                const auto& selected = app.d_streams[static_cast<std::size_t>(bounded(app.d_stream_sel, app.d_streams.size()))];
-                source_info.set_title(tr("Dettagli fonte", "Source details"));
-                std::vector<ui::TextBlock> blocks;
-                blocks.push_back(ui::TextBlock::heading(provider_text(selected.name), 2));
-                if (!selected.addon.empty()) blocks.push_back(ui::TextBlock::key_value("Add-on", selected.addon));
-                blocks.push_back(ui::TextBlock::divider());
-                blocks.push_back(ui::TextBlock::paragraph(provider_text(selected.desc)));
-                source_text.set_content(std::move(blocks));
-                source_text.scroll_to(0, true);
-                source_info.open(feedback);
-                place(source_text, source_info.content_rect());
-                return;
+            if (app.d_library_focus) {
+                detail_library.handle(input_frame, feedback);
+            } else {
+                if (app.d_zone == "streams" && input_frame.is_pressed(Action::north) && !app.d_streams.empty()) {
+                    const auto& selected = app.d_streams[static_cast<std::size_t>(bounded(app.d_stream_sel, app.d_streams.size()))];
+                    source_info.set_title(tr("Dettagli fonte", "Source details"));
+                    std::vector<ui::TextBlock> blocks;
+                    blocks.push_back(ui::TextBlock::heading(provider_text(selected.name), 2));
+                    if (!selected.addon.empty()) blocks.push_back(ui::TextBlock::key_value("Add-on", selected.addon));
+                    blocks.push_back(ui::TextBlock::divider());
+                    blocks.push_back(ui::TextBlock::paragraph(provider_text(selected.desc)));
+                    source_text.set_content(std::move(blocks));
+                    source_text.scroll_to(0, true);
+                    source_info.open(feedback);
+                    place(source_text, source_info.content_rect());
+                    return;
+                }
+                if (app.d_zone == "episodes" || app.d_zone == "seasons") episodes.handle(input_frame, feedback);
+                else streams.handle(input_frame, feedback);
             }
-            if (app.d_zone == "episodes" || app.d_zone == "seasons") episodes.handle(input_frame, feedback);
-            else streams.handle(input_frame, feedback);
         } else if (app.zone == "searchbox") search.handle(input_frame, feedback);
         else if (app.zone == "filters") filters.handle(input_frame, feedback);
         else if (app.view == "home" || app.view == "search") {
@@ -2935,8 +2961,9 @@ struct HomeUi::Impl {
         if (texture(app.d_logo)) picture(c, app.d_logo, {kLeft, 160, 560, 120}, 0);
         else {
             const float title_size = app.d_name.size() > 48 ? 49.0f : 61.0f;
-            text(c, c.fonts.semibold, app.d_name, kLeft, 252, title_size, theme.text, 1530);
+            text(c, c.fonts.semibold, app.d_name, kLeft, 252, title_size, theme.text, kWidth - 452);
         }
+        detail_library.draw(c);
         paint_metadata(c, app.d_year, app.d_runtime, app.d_imdb, app.d_genres, kLeft, 314, 1500);
         const float copy_width = app.d_series ? 1510.0f : 824.0f;
         if (app.d_series && app.d_zone != "streams") {
@@ -3298,7 +3325,12 @@ struct HomeUi::Impl {
             // The ordinary playback legend is drawn inside the transport's
             // single glass panel by paint_playback_bar().
         } else if (app.view == "detail") {
-            if (app.d_series && app.d_zone != "streams")
+            if (app.d_library_focus)
+                hint_row(c, theme, {{cross, app.d_in_library
+                                         ? tr("Rimuovi dalla libreria", "Remove from library")
+                                         : tr("Aggiungi alla libreria", "Add to library")},
+                                    {circle, tr("Indietro", "Back")}});
+            else if (app.d_series && app.d_zone != "streams")
                 hint_row(c, theme, {{cross, tr("Vedi fonti", "Show sources")},
                                     {ui::Button::l1, tr("Stagioni", "Seasons"), ui::Button::r1},
                                     {triangle, tr("Segna visto", "Mark watched")}, {circle, tr("Indietro", "Back")}});

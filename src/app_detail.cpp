@@ -167,6 +167,8 @@ void App::detail_open(const Item& it) {
 	d_logo = art(it.logo, ArtKind::LogoBox);
 	art(it.logo, ArtKind::LaunchLogo);
 	d_series = it.type == "series" || it.type == "anime";
+	d_in_library = in_library(it.id);
+	d_library_focus = false;
 	d_zone = d_series ? "episodes" : "streams";
 	d_episodes.clear();
 	d_season_videos_.clear();
@@ -218,6 +220,7 @@ void App::detail_open(const Item& it) {
 		} else {
 			d_series = false;
 			d_zone = "streams";
+		d_library_focus = false;
 			detail_load_streams(it.video_id.empty() ? it.id : it.video_id);
 		}
 		dirty_all();
@@ -337,6 +340,7 @@ void App::detail_apply_meta() {
 	if (d_item_.background.empty()) d_item_.background = m.background;
 	if (d_item_.logo.empty()) d_item_.logo = m.logo;
 	if (d_item_.name.empty()) d_item_.name = m.name;
+	if (d_item_.type.empty()) d_item_.type = m.type;
 	d_background = art(m.background.empty() ? d_item_.background : m.background, ArtKind::Backdrop);
 	d_logo = art(m.logo.empty() ? d_item_.logo : m.logo, ArtKind::LogoBox);
 	art(m.logo.empty() ? d_item_.logo : m.logo, ArtKind::LaunchLogo);
@@ -371,6 +375,7 @@ void App::detail_apply_meta() {
 					if (d_seasons_[i] == episode_season(v)) season_idx = int(i);
 			}
 		d_zone = "episodes";
+		d_library_focus = false;
 		detail_set_season(season_idx);
 		if (!resume_vid.empty())
 			for (size_t i = 0; i < d_season_videos_.size(); i++)
@@ -382,6 +387,7 @@ void App::detail_apply_meta() {
 		d_series = false;
 		d_seasons.clear();
 		d_zone = "streams";
+		d_library_focus = false;
 		std::string vid = m.default_video_id;
 		if (m.is_live || m.has_scheduled_videos) vid = m.id;  // programme IDs are not channel stream IDs
 		if (vid.empty()) vid = m.videos.size() == 1 ? m.videos[0].id : m.id;
@@ -824,6 +830,18 @@ void App::detail_select_source(int index) {
 	detail_refresh_streams();
 }
 
+void App::detail_toggle_library() {
+	Item item = d_item_;
+	if (d_meta_loaded_) {
+		if (item.name.empty()) item.name = d_meta_.name;
+		if (item.type.empty()) item.type = d_meta_.type;
+		if (item.poster.empty()) item.poster = d_meta_.poster;
+		if (item.background.empty()) item.background = d_meta_.background;
+		if (item.logo.empty()) item.logo = d_meta_.logo;
+	}
+	toggle_library(item);
+}
+
 void App::detail_close() {
 	d_gen_++;
 	d_meta_gen_++;
@@ -831,6 +849,7 @@ void App::detail_close() {
 	if (d_meta_cancel_) d_meta_cancel_->store(true);
 	d_meta_pending_ = false;
 	d_pending_video_id_.clear();
+	d_library_focus = false;
 	view = return_view_;
 	zone = return_zone_;
 	if (view == "home") refresh_home_cards();
@@ -844,8 +863,19 @@ void App::detail_button(Btn b) {
 	autoplay_pending_ = false;  // any button cancels playing the next episode
 	// Old saved/UI fixtures can still name the removed season-focus stage.
 	if (d_zone == "seasons") d_zone = "episodes";
+	if (d_library_focus) {
+		switch (b) {
+		case Btn::Cross: detail_toggle_library(); break;
+		case Btn::Down:
+		case Btn::Circle: d_library_focus = false; break;
+		default: break;
+		}
+		dirty_all();
+		return;
+	}
 	if (d_zone == "episodes") {
 		switch (b) {
+		case Btn::Up: d_library_focus = true; break;
 		case Btn::L1:
 		case Btn::R1:
 			if (!d_seasons_.empty()) {
@@ -866,6 +896,7 @@ void App::detail_button(Btn b) {
 		case Btn::Cross:
 			if (d_episode_sel >= 0 && d_episode_sel < int(d_season_videos_.size())) {
 				d_zone = "streams";
+		d_library_focus = false;
 				detail_load_streams(d_season_videos_[d_episode_sel]->id);
 			}
 			break;
@@ -888,7 +919,8 @@ void App::detail_button(Btn b) {
 	case Btn::L1: detail_select_source(d_source_sel - 1); break;
 	case Btn::R1: detail_select_source(d_source_sel + 1); break;
 	case Btn::Up:
-		if (d_stream_sel > 0) d_stream_sel--;
+		if (!d_pick_res && (d_stream_sel == 0 || d_streams.empty())) d_library_focus = true;
+		else if (d_stream_sel > 0) d_stream_sel--;
 		break;
 	case Btn::Down:
 		if (d_stream_sel + 1 < int(d_streams.size())) d_stream_sel++;
@@ -929,6 +961,7 @@ void App::detail_button(Btn b) {
 			if (d_stream_cancel_) d_stream_cancel_->store(true);
 			d_pending_video_id_.clear();
 			d_zone = "episodes";
+		d_library_focus = false;
 		} else {
 			detail_close();
 			return;

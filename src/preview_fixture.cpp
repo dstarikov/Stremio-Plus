@@ -77,6 +77,8 @@ void set_detail(App& app, const Fixture& fixture, bool sources) {
     app.d_directors = jstr(detail, "directors");
     app.d_resume = jstr(detail, "resume");
     app.d_series = jbool(detail, "series");
+    app.d_in_library = card.in_library;
+    app.d_library_focus = false;
     app.d_season_label = jstr(detail, "season", "Stagione 1");
     app.d_seasons = {{"Speciali"}, {"Stagione 1"}, {"Stagione 2"}, {"Stagione 3"}, {"Stagione 4"}};
     app.d_season_sel = 1;
@@ -255,6 +257,7 @@ bool load_preview_fixture(App& app, const std::string& scenario, const std::stri
         if (scenario == "episodes_last") app.d_episode_sel = std::max(0, static_cast<int>(app.d_episodes.size()) - 1);
         if (scenario == "movie_streams") {
             app.d_series = false; app.d_episodes.clear(); app.d_zone = "streams";
+            app.d_in_library = hero.in_library; app.d_library_focus = false;
             app.d_name = hero.title; app.d_background = hero.background; app.d_logo = hero.logo;
             app.d_description = hero.description; app.d_year = hero.year; app.d_runtime = hero.runtime;
             app.d_imdb = hero.rating; app.d_genres = "Fantascienza · Avventura · Dramma";
