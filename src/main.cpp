@@ -333,21 +333,6 @@ bool storage_error_screen(const Options& o, const Ps5StoragePaths& storage) {
     bool first = true;
     while (true) {
         const auto now = hui::sys::monotonic_us();
-#ifdef PLATFORM_PS5_NATIVE
-        if (now - last_user_poll >= 500000) {
-            last_user_poll = now;
-            const auto fg = query_ps5_foreground_user();
-            if (!fg.profile_id.empty() && fg.profile_id != app.active_user_profile()) {
-                dlog("PS5 user profile switched: %s -> %s (%s)",
-                     app.active_user_profile().c_str(), fg.profile_id.c_str(), fg.name.c_str());
-                app.switch_user_profile(fg.profile_id, fg.name);
-                if (fg.id >= 0 && pad.user() != fg.id && !pad.switch_user(fg.id))
-                    dlog("Controller unavailable after profile switch to 0x%x", unsigned(fg.id));
-            } else if (fg.id >= 0 && pad.user() != fg.id) {
-                pad.switch_user(fg.id);
-            }
-        }
-#endif
         std::array<hui::PadSample, 64> samples;
         const auto count = pad.read(samples);
         const auto input = tracker.update(std::span<const hui::PadSample>(samples.data(), count), std::uint64_t(now));
