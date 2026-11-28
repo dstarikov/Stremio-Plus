@@ -358,31 +358,51 @@ struct AppProtocolTest {
         const auto profile = directory + "/video-controls";
         expect(make_dirs(profile), "video settings fixture directory is created");
         App app; prepare(app, profile);
-        expect(app.settings_.display_refresh == 0 && !app.settings_.audio_passthrough,
-               "HDMI changes and passthrough remain opt-in");
+        expect(app.settings_.display_refresh == 0 && !app.settings_.audio_passthrough &&
+               app.settings_.video_upscaler == "off" && app.settings_.video_sharpening == 0,
+               "HDMI changes, passthrough, upscaler and sharpening default to off/zero");
         for (const auto& language : {"it", "en"}) {
             app.settings_.ui_language = language; app.settings_refresh();
+            expect(std::any_of(app.s_rows.begin(), app.s_rows.end(), [](const auto& setting) {
+                return setting.id == "video_upscaler";
+            }) && std::any_of(app.s_rows.begin(), app.s_rows.end(), [](const auto& setting) {
+                return setting.id == "video_sharpening";
+            }), "video upscaler and sharpening are exposed in both interface languages");
             expect(std::none_of(app.s_rows.begin(), app.s_rows.end(), [](const auto& setting) {
-                return setting.id == "video_upscaler" || setting.id == "video_sharpness" ||
-                       setting.id == "motion_smoothing";
-            }), "removed video effects are absent in both interface languages");
+                return setting.id == "video_sharpness" || setting.id == "motion_smoothing";
+            }), "retired legacy effect keys remain absent");
         }
         app.set_setting_value(row(app, "display_refresh"), 2);
         app.s_sel = row(app, "audio_passthrough"); app.on_button(Btn::Cross);
-        expect(app.settings_.display_refresh == 2 && app.settings_.audio_passthrough,
-               "retained video options route to their own values after settings regrouping");
+        app.set_video_setting("video_upscaler", 2);
+        app.set_video_setting("video_sharpening", 40);
+        expect(app.settings_.display_refresh == 2 && app.settings_.audio_passthrough &&
+               app.settings_.video_upscaler == "fsr1" && app.settings_.video_sharpening == 40,
+               "video upscaler and sharpening route to their own values independently");
+        app.set_video_upscaler("anime4k_hq");
+        expect(app.settings_.video_upscaler == "anime4k_hq" && app.settings_.video_sharpening == 40,
+               "set_video_upscaler updates preset without altering sharpening");
+        app.set_video_setting("video_sharpening", -20);
+        expect(app.settings_.video_sharpening == 0, "video sharpening clamps below zero");
+        app.set_video_setting("video_sharpening", 150);
+        expect(app.settings_.video_sharpening == 100, "video sharpening clamps above 100");
+        app.set_video_setting("video_sharpening", 60);
         app.offline_ = false; app.save_settings(); app.flush_settings(true);
         App restored; prepare(restored, profile); restored.load_settings(); restored.settings_refresh();
-        expect(restored.settings_.display_refresh == 2 && restored.settings_.audio_passthrough,
-               "HDMI and audio options survive a real settings file round trip");
+        expect(restored.settings_.display_refresh == 2 && restored.settings_.audio_passthrough &&
+               restored.settings_.video_upscaler == "anime4k_hq" && restored.settings_.video_sharpening == 60,
+               "HDMI, audio, upscaler and sharpening options survive a real settings file round trip");
         restored.set_setting_value(row(restored, "display_refresh"), std::numeric_limits<float>::infinity());
-        expect(restored.settings_.display_refresh == 2, "nonfinite input cannot change the HDMI preference");
-        expect(save_json(profile + "/settings.json", json{{"video_upscaler", 1.5},
-            {"display_refresh", 1e100}, {"motion_smoothing", -1}, {"video_sharpness", 9},
-            {"audio_passthrough", "true"}}), "invalid video setting fixture saved");
+        restored.set_video_setting("video_sharpening", std::numeric_limits<float>::quiet_NaN());
+        expect(restored.settings_.display_refresh == 2 && restored.settings_.video_sharpening == 60,
+               "nonfinite input cannot change HDMI or sharpening preferences");
+        expect(save_json(profile + "/settings.json", json{{"video_upscaler", "unknown_preset"},
+            {"video_sharpening", 250}, {"display_refresh", 1e100}, {"motion_smoothing", -1},
+            {"video_sharpness", 9}, {"audio_passthrough", "true"}}), "invalid video setting fixture saved");
         App invalid; prepare(invalid, profile); invalid.load_settings();
-        expect(invalid.settings_.display_refresh == 0 && !invalid.settings_.audio_passthrough,
-               "malformed HDMI and boolean settings fall back safely alongside ignored legacy effects");
+        expect(invalid.settings_.display_refresh == 0 && !invalid.settings_.audio_passthrough &&
+               invalid.settings_.video_upscaler == "off" && invalid.settings_.video_sharpening == 100,
+               "malformed upscaler falls back to off and out-of-range sharpening clamps to 100");
         const json legacy = {{"video_upscaler", 2}, {"video_sharpness", .7}, {"motion_smoothing", 2},
             {"audio_languages", "eng, jpn"}, {"display_output_mode", "2160p"},
             {"display_refresh", 1}, {"audio_passthrough", true}, {"download_directory", profile + "/downloads"},
@@ -392,8 +412,9 @@ struct AppProtocolTest {
         upgraded.offline_ = false; upgraded.save_settings(); upgraded.flush_settings(true);
         json saved;
         expect(load_json(profile + "/settings.json", saved), "legacy effect preferences migrate through normal persistence");
-        expect(!saved.contains("video_upscaler") && !saved.contains("video_sharpness") &&
-               !saved.contains("motion_smoothing"), "retired effect values are ignored and omitted from the saved profile");
+        expect(jstr(saved, "video_upscaler") == "off" && jnum(saved, "video_sharpening") == 0 &&
+               !saved.contains("video_sharpness") && !saved.contains("motion_smoothing"),
+               "legacy numeric upscaler falls back to off and retired effect keys are omitted");
         for (const auto* key : {"audio_languages", "display_output_mode", "display_refresh", "audio_passthrough",
                                "download_directory", "auth_key", "user_email"})
             expect(saved.at(key) == legacy.at(key), "removing effects preserves existing media, display, download and account preferences");

@@ -205,6 +205,9 @@ void App::load_settings() {
         settings_.date_components = std::isfinite(date_parts) ? int(std::clamp(date_parts, 0.0, double(kAllDateComponents))) : kAllDateComponents;
         settings_.controller_ambient_light = jbool(j, "controller_ambient_light", true);
         settings_.hdr_output = jbool(j, "hdr_output", true);
+        settings_.video_upscaler = known("video_upscaler", "off", {"off", "lanczos", "fsr1", "anime4k_fast", "anime4k_hq"});
+        const double video_sharp = jnum(j, "video_sharpening", 0);
+        settings_.video_sharpening = std::isfinite(video_sharp) ? std::clamp(int(std::lround(video_sharp)), 0, 100) : 0;
         settings_.diagnostics_server = jbool(j, "diagnostics_server", false);
 
 		const json& ex = jobj(j, "extra_addons");
@@ -299,7 +302,10 @@ void App::flush_settings(bool synchronous) {
         {"shoulder_seek_seconds", settings_.shoulder_seek_seconds},
         {"date_format", settings_.date_format}, {"date_components", settings_.date_components},
         {"controller_ambient_light", settings_.controller_ambient_light},
-        {"hdr_output", settings_.hdr_output}, {"diagnostics_server", settings_.diagnostics_server},
+        {"hdr_output", settings_.hdr_output},
+        {"video_upscaler", settings_.video_upscaler},
+        {"video_sharpening", settings_.video_sharpening},
+        {"diagnostics_server", settings_.diagnostics_server},
         {"subtitle_offset_ms", settings_.subtitle_offset_ms},
         {"display_output_mode", display_output_preference_name(settings_.display_resolution)},
 		{"display_refresh", settings_.display_refresh},

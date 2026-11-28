@@ -19,7 +19,7 @@ enum Row {
     SubVerticalOffset, SubBackground, SubColor, SubEffect, SubFont, SubDelay,
     AudioLangs, Autoplay, NextEpisodeDelay, SeekStep, ShoulderSeekStep, StreamCache, Resolution, ReducedMotion, Contrast,
     ControllerLight, Sounds, Volume, Statistics, Addons, Reload, DiagServer, Exit,
-    AudioPassthrough, DisplayRefresh, HdrOutput, Count
+    AudioPassthrough, DisplayRefresh, HdrOutput, VideoUpscaler, VideoSharpening, Count
 };
 
 struct LanguageChoice { const char* code; const char* italian; const char* english; };
@@ -247,6 +247,18 @@ void App::settings_refresh() {
         t("Passa la console in HDR10 mentre un video HDR10, HLG o Dolby Vision (profilo 7 o 8) è in riproduzione su uno schermo HDR. Richiede l'impostazione PS5 HDR: Attivo quando supportato.",
           "Switches the console to HDR10 while an HDR10, HLG or Dolby Vision (profile 7 or 8) video plays on an HDR display. Needs the PS5 setting HDR: On When Supported."));
     toggle(HdrOutput, settings_.hdr_output);
+    row(VideoUpscaler, "video_upscaler", t("Upscaling video GPU", "GPU video upscaler"),
+        t("Scala i video a risoluzione inferiore su GPU. Indipendente dalla nitidezza.",
+          "Upscales lower-resolution video on the GPU. Independent from sharpening."));
+    choice(VideoUpscaler, {t("Disattivato (Bilineare)", "Off (Bilinear)"), "Lanczos-2", "AMD FSR 1.0 (EASU)", "Anime4K Fast", "Anime4K HQ"},
+        settings_.video_upscaler == "lanczos" ? 1 :
+        settings_.video_upscaler == "fsr1" ? 2 :
+        settings_.video_upscaler == "anime4k_fast" ? 3 :
+        settings_.video_upscaler == "anime4k_hq" ? 4 : 0);
+    row(VideoSharpening, "video_sharpening", t("Nitidezza video (CAS)", "Video sharpening (CAS)"),
+        t("Passaggio finale AMD FidelityFX CAS applicato sopra qualsiasi upscaler (o da solo).",
+          "Final AMD FidelityFX CAS pass applied on top of any upscaler (or standalone)."));
+    slider(VideoSharpening, float(settings_.video_sharpening), 0, 100, 10, "%");
     row(DiagServer, "diagnostics_server", t("Server di diagnostica", "Diagnostics server"),
         t("Pubblica il registro dell'app via HTTP sulla porta 9029, per i test da un computer sulla stessa rete. Nessuna autenticazione: solo in casa.",
           "Serves the app log over HTTP on port 9029, for testing from a computer on the same network. No authentication: home networks only."));
@@ -296,6 +308,12 @@ void App::set_setting_value(int row, float value) {
     case AudioPassthrough: settings_.audio_passthrough = n != 0; break;
     case DisplayRefresh: settings_.display_refresh = std::clamp(n, 0, 2); break;
     case HdrOutput: settings_.hdr_output = n != 0; break;
+    case VideoUpscaler: {
+        const char* values[] = {"off", "lanczos", "fsr1", "anime4k_fast", "anime4k_hq"};
+        settings_.video_upscaler = values[std::clamp(n, 0, 4)];
+        break;
+    }
+    case VideoSharpening: settings_.video_sharpening = std::clamp(n, 0, 100); break;
     case DiagServer: settings_.diagnostics_server = n != 0; break;
     default: return;
     }
@@ -321,6 +339,29 @@ void App::set_subtitle_setting(const std::string& id, float value) {
     else if (id == "subtitle_font") row = SubFont;
     else if (id == "subtitle_offset_ms") row = SubDelay;
     if (row >= 0) set_setting_value(row, value);
+}
+
+void App::set_video_setting(const std::string& id, float value) {
+    if (!std::isfinite(value)) return;
+    int row = -1;
+    if (id == "video_upscaler") row = VideoUpscaler;
+    else if (id == "video_sharpening") row = VideoSharpening;
+    if (row >= 0) {
+        set_setting_value(row, value);
+        dirty_all();
+    }
+}
+
+void App::set_video_upscaler(const std::string& preset) {
+    static const char* kAllowed[] = {"off", "lanczos", "fsr1", "anime4k_fast", "anime4k_hq"};
+    bool valid = false;
+    for (const char* name : kAllowed) {
+        if (preset == name) { valid = true; break; }
+    }
+    settings_.video_upscaler = valid ? preset : "off";
+    save_settings();
+    settings_refresh();
+    dirty_all();
 }
 
 void App::settings_button(Btn button) {

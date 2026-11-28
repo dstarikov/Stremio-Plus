@@ -175,6 +175,11 @@ void VideoGl::set_hdr_output(bool on) {
     // The output texture's format follows at the next upload.
     if (source_hdr_) format_ = -1;
 }
+void VideoGl::set_hdr_pq_texture(bool on) {
+    if (hdr_pq_texture_ == on) return;
+    hdr_pq_texture_ = on;
+    if (source_hdr_) format_ = -1;
+}
 bool VideoGl::hdr_frame(const Player::VideoFrame& frame) {
     return frame.layout != Player::VideoFrame::Layout::Bgra &&
         (frame.colors == YuvColors::Hdr10 || frame.hlg) && !frame.dovi;
@@ -225,7 +230,8 @@ bool VideoGl::upload(const Player::VideoFrame& f) {
     const int layout = f.layout == Layout::Bgra ? 0 : f.layout == Layout::Nv12 ? 1 : 2;
     const bool source_hdr = hdr_frame(f);
     const bool ten_bit = hdr_output_ && source_hdr;
-    const int format = layout + (f.wide ? 4 : 0) + (ten_bit ? 8 : 0);
+    bool render_pq_tex = ten_bit && hdr_pq_texture_;
+    const int format = layout + (f.wide ? 4 : 0) + (ten_bit ? 8 : 0) + (render_pq_tex ? 16 : 0);
     const int cw = (f.w + 1) / 2, ch = (f.h + 1) / 2;
     const int bytes = f.wide ? 2 : 1;
     const int count = layout == 0 ? 1 : layout == 1 ? 2 : 3;
@@ -274,16 +280,29 @@ bool VideoGl::upload(const Player::VideoFrame& f) {
         // SDR needs a source-sized RGBA target. HDR is composed directly
         // from the sampled YUV planes in hdr_out, avoiding another 32 MiB
         // 4K surface and the native driver's RGB10_A2 render-target path.
-        if (!ten_bit) {
-            if (!allocate(output_, GL_TEXTURE_2D, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, f.w, f.h))
-                return failed_setup(Failure::Allocation, "output_storage", -1, allocation_error);
-            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, output_, 0);
-            const GLenum framebuffer_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-            const GLenum framebuffer_error = consume_gl_errors();
-            if (framebuffer_status != GL_FRAMEBUFFER_COMPLETE || framebuffer_error != GL_NO_ERROR)
-                return failed_setup(framebuffer_error == GL_OUT_OF_MEMORY ? Failure::Allocation : Failure::Framebuffer,
-                                    "output_framebuffer", -1, framebuffer_error, framebuffer_status);
+        if (!ten_bit || render_pq_tex) {
+            const GLenum out_internal = render_pq_tex ? GL_RGB10_A2 : GL_RGBA8;
+            const GLenum out_type = render_pq_tex ? GL_UNSIGNED_INT_2_10_10_10_REV : GL_UNSIGNED_BYTE;
+            if (!allocate(output_, GL_TEXTURE_2D, out_internal, GL_RGBA, out_type, f.w, f.h)) {
+                if (!render_pq_tex)
+                    return failed_setup(Failure::Allocation, "output_storage", -1, allocation_error);
+                if (output_) { glDeleteTextures(1, &output_); output_ = 0; }
+                render_pq_tex = false;
+            } else {
+                glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, output_, 0);
+                const GLenum framebuffer_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                const GLenum framebuffer_error = consume_gl_errors();
+                if (framebuffer_status != GL_FRAMEBUFFER_COMPLETE || framebuffer_error != GL_NO_ERROR) {
+                    if (!render_pq_tex)
+                        return failed_setup(framebuffer_error == GL_OUT_OF_MEMORY ? Failure::Allocation : Failure::Framebuffer,
+                                            "output_framebuffer", -1, framebuffer_error, framebuffer_status);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+                    glDeleteTextures(1, &output_);
+                    output_ = 0;
+                    render_pq_tex = false;
+                }
+            }
         }
         output_pq_ = ten_bit;
         for (int i = 0; i < count; ++i) {
@@ -318,7 +337,7 @@ bool VideoGl::upload(const Player::VideoFrame& f) {
     upload_timing_.plane_ms = elapsed_ms(planes_started);
     const auto draw_started = UploadClock::now();
     dovi_active_ = bool(f.dovi);
-    if (!ten_bit) {
+    if (!ten_bit || output_ != 0) {
         glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_); glViewport(0, 0, f.w, f.h);
         glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_FRAMEBUFFER_SRGB);
         glUseProgram(program_); glBindVertexArray(vao_);
