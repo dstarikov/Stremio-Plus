@@ -458,6 +458,36 @@ struct AppProtocolTest {
         expect(restored.settings_.auth_key == "fixture-account-token" && restored.settings_.user_email == "viewer@example.invalid",
                "forcing native playback preserves the signed-in account across migration and restart");
     }
+    static void subtitle_vertical_offset(const std::string& directory) {
+        App app; prepare(app, directory);
+        expect(app.settings_.sub_vertical_offset == 0, "subtitle vertical offset defaults to 0");
+        const int vrow = row(app, "subtitle_vertical_offset");
+        expect(app.s_rows[vrow].kind == "slider" && app.s_rows[vrow].minimum == -160 &&
+               app.s_rows[vrow].maximum == 80 && app.s_rows[vrow].step == 10,
+               "subtitle vertical offset row exposes [-160, 80] step 10 slider");
+        app.offline_ = false;
+        app.set_setting_value(vrow, 40.0f);
+        app.flush_settings(true);
+        App restored; prepare(restored, directory); restored.load_settings();
+        expect(restored.settings_.sub_vertical_offset == 40, "positive subtitle vertical offset persists");
+        restored.offline_ = false;
+        restored.set_subtitle_setting("subtitle_vertical_offset", -120.0f);
+        restored.flush_settings(true);
+        App restored_neg; prepare(restored_neg, directory); restored_neg.load_settings();
+        expect(restored_neg.settings_.sub_vertical_offset == -120, "negative subtitle vertical offset persists");
+        expect(save_json(directory + "/settings.json", json{{"subtitle_vertical_offset", -500}}),
+               "underflow vertical offset fixture is written");
+        App clamped_low; prepare(clamped_low, directory); clamped_low.load_settings();
+        expect(clamped_low.settings_.sub_vertical_offset == -160, "subtitle vertical offset clamps to -160");
+        expect(save_json(directory + "/settings.json", json{{"subtitle_vertical_offset", 500}}),
+               "overflow vertical offset fixture is written");
+        App clamped_high; prepare(clamped_high, directory); clamped_high.load_settings();
+        expect(clamped_high.settings_.sub_vertical_offset == 80, "subtitle vertical offset clamps to +80");
+        expect(save_json(directory + "/settings.json", json{{"subtitle_vertical_offset", "invalid"}}),
+               "invalid vertical offset fixture is written");
+        App fallback; prepare(fallback, directory); fallback.load_settings();
+        expect(fallback.settings_.sub_vertical_offset == 0, "invalid vertical offset falls back to 0");
+    }
 };
 
 int main(int argc, char** argv) {
@@ -473,6 +503,7 @@ int main(int argc, char** argv) {
         AppProtocolTest::video_controls_and_persistence(argv[1]);
         AppProtocolTest::engine_policy_and_migration(argv[1]);
         AppProtocolTest::download_order(argv[1]);
+        AppProtocolTest::subtitle_vertical_offset(argv[1]);
         expect(unexpected_http == 0, "no HTTP is required to edit settings or navigate offline");
         std::cout << "PREFERENCES_TESTS_OK checks=" << checks << " real_http_requests=" << unexpected_http << '\n';
         return 0;

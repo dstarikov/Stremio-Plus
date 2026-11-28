@@ -16,7 +16,7 @@
 namespace {
 enum Row {
     Account, Language, DateComponents, DateFormat, TorrentSpeed, DownloadDirectory, SubLangs, AutoSubs, SubSize,
-    SubBackground, SubColor, SubEffect, SubFont, SubDelay,
+    SubVerticalOffset, SubBackground, SubColor, SubEffect, SubFont, SubDelay,
     AudioLangs, Autoplay, NextEpisodeDelay, SeekStep, ShoulderSeekStep, StreamCache, Resolution, ReducedMotion, Contrast,
     ControllerLight, Sounds, Volume, Statistics, Addons, Reload, DiagServer, Exit,
     AudioPassthrough, DisplayRefresh, HdrOutput, Count
@@ -168,6 +168,10 @@ void App::settings_refresh() {
         t("Scegli la prima traccia disponibile nella lingua preferita.", "Select the first available subtitle in your preferred language.")); toggle(AutoSubs, settings_.auto_subtitles);
     row(SubSize, "subtitle_size", t("Dimensione sottotitoli", "Subtitle size"), "");
     choice(SubSize, {t("Piccola", "Small"), t("Media", "Medium"), t("Grande", "Large")}, settings_.sub_size == "sub-s" ? 0 : settings_.sub_size == "sub-l" ? 2 : 1);
+    row(SubVerticalOffset, "subtitle_vertical_offset", t("Posizione verticale sottotitoli", "Subtitle vertical position"),
+        t("Sposta i sottotitoli in alto o in basso (valori positivi li portano nelle bande nere).",
+          "Move subtitles up or down (positive values move them into the letterbox bars)."));
+    slider(SubVerticalOffset, float(settings_.sub_vertical_offset), -160, 80, 10, " px");
     row(SubBackground, "subtitle_background_opacity", t("Opacità sfondo sottotitoli", "Subtitle background opacity"),
         t("Da trasparente a coprente. L'anteprima si aggiorna subito.", "From transparent to opaque. The preview updates immediately."));
     slider(SubBackground, float(settings_.sub_background_opacity), 0, 100, 5, "%");
@@ -260,6 +264,7 @@ void App::set_setting_value(int row, float value) {
         break;
     case AutoSubs: settings_.auto_subtitles = n != 0; break;
     case SubSize: settings_.sub_size = n <= 0 ? "sub-s" : n >= 2 ? "sub-l" : "sub-m"; w_sub_size = settings_.sub_size; break;
+    case SubVerticalOffset: settings_.sub_vertical_offset = std::clamp(n, -160, 80); break;
     case SubBackground: settings_.sub_background_opacity = std::clamp(n, 0, 100); break;
     case SubColor: { const char* values[] = {"white", "yellow", "green", "cyan"}; settings_.sub_color = values[std::clamp(n, 0, 3)]; break; }
     case SubEffect: { const char* values[] = {"none", "outline", "shadow", "raised", "depressed"}; settings_.sub_effect = values[std::clamp(n, 0, 4)]; break; }
@@ -287,6 +292,27 @@ void App::set_setting_value(int row, float value) {
     default: return;
     }
     save_settings(); settings_refresh();
+}
+
+void App::set_subtitle_setting(const std::string& id, float value) {
+    if (!std::isfinite(value)) return;
+    if (id == "subtitle_delay") {
+        w_sub_delay_ = std::clamp(double(value), -20.0, 20.0);
+        settings_.subtitle_offset_ms = std::clamp(int(std::lround(w_sub_delay_ * 1000.0)), -10000, 10000);
+        save_settings();
+        if (menu_visible) watch_build_menu();
+        dirty_all();
+        return;
+    }
+    int row = -1;
+    if (id == "subtitle_size") row = SubSize;
+    else if (id == "subtitle_vertical_offset") row = SubVerticalOffset;
+    else if (id == "subtitle_background_opacity") row = SubBackground;
+    else if (id == "subtitle_color") row = SubColor;
+    else if (id == "subtitle_effect") row = SubEffect;
+    else if (id == "subtitle_font") row = SubFont;
+    else if (id == "subtitle_offset_ms") row = SubDelay;
+    if (row >= 0) set_setting_value(row, value);
 }
 
 void App::settings_button(Btn button) {
