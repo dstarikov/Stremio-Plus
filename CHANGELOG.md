@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Press R3 during a series episode to skip to the next episode and start playing it straight away, without going back to the episode list or answering the start/resume choice. The skipped episode keeps its bookmark and is not marked watched; the next one resumes its own saved position if it has one, otherwise starts from the beginning. R3 prefers the same binge group, then the same add-on, and starts as soon as that add-on has answered instead of waiting for every add-on. Offline playback moves only to the exact adjacent completed download. R3 no longer triggers the manual add-on subtitle refresh during playback; subtitles still load automatically when playback starts and again once the file hash and size are known.
+- Improve anime (ASS) subtitles in the existing subtitle renderer. Lines aligned to the top (`\an7`-`\an9`, legacy `\a5`-`\a7` or a top-aligned style) are drawn at the top and middle-aligned signs in the middle, instead of piling up over the dialogue. Translator comments (`{...}` blocks without tags) and vector drawings (`\p1` ... `\p0`) are hidden, as libass hides them. Music notes (♩♪♫♬) were added to the subtitle fonts, and zero-width or direction marks, no-break and ideographic spaces no longer render as `?`. Applies to add-on subtitle files and embedded tracks; SRT lines with `{\an8}` are placed at the top too.
 
 ## 0.6.00 - 2026-11-03
 
