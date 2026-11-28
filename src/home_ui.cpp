@@ -617,6 +617,7 @@ struct HomeUi::Impl {
     std::unordered_map<std::string, ui::ProgressBar> download_progress;
     ui::TabBar track_tabs;
     ui::Slider subtitle_delay;
+    ui::Form sub_settings;
     ui::MediaControls media;
     ui::ProgressBar work, launch_work, directory_move;
     ui::Spinner spinner, launch_spinner, playback_spinner, directory_spinner;
@@ -917,9 +918,10 @@ struct HomeUi::Impl {
         track_tabs.style.height = 56;
         track_tabs.style.text_size = 25;
         track_tabs.style.track = true;
+        track_tabs.style.wrap = true;
         track_tabs.style.glyph_width = 26;
         track_tabs.glyph = [](Canvas& c, const Rect& box, const ui::TabItem&, int index, float, Color ink) {
-            icon(c, box, index == 0 ? 6 : 7, ink);
+            icon(c, box, index == 0 ? 6 : index == 1 ? 7 : 16, ink);
         };
         track_tabs.set_focused(false);
 
@@ -933,6 +935,19 @@ struct HomeUi::Impl {
             std::snprintf(formatted, sizeof(formatted), "%+.2f s", static_cast<double>(value));
             return std::string(formatted);
         };
+
+        sub_settings.style.row_height = 70;
+        sub_settings.style.label_size = 24;
+        sub_settings.style.value_size = 22;
+        sub_settings.style.description_inline = false;
+        sub_settings.style.highlight.kind = ui::HighlightKind::ring;
+        sub_settings.style.highlight.color = Color::rgb(0xa58bf4);
+        sub_settings.style.panel = false;
+        sub_settings.style.on_page = false;
+        sub_settings.style.label_ratio = .52f;
+        sub_settings.style.control_width = 240;
+        sub_settings.style.number_width = 110;
+        sub_settings.style.padding = 16;
 
         media.style.layout = ui::MediaLayout::compact;
         media.style.show_art = false;
@@ -1270,6 +1285,8 @@ struct HomeUi::Impl {
         component_theme(subtitles, reduced);
         component_theme(track_tabs, reduced);
         component_theme(subtitle_delay, reduced);
+        component_theme(sub_settings, reduced);
+        sub_settings.style.highlight.color = theme.accent;
         component_theme(media, reduced);
         component_theme(work, reduced);
         component_theme(launch_work, reduced);
@@ -1804,6 +1821,7 @@ struct HomeUi::Impl {
                         static_cast<float>(source.maximum), static_cast<float>(source.step));
                     if (source.id.find("volume") != std::string::npos || source.id == "subtitle_background_opacity") row.unit = " %";
                     else if (source.id == "subtitle_offset_ms") row.unit = " ms";
+                    else if (source.id == "subtitle_vertical_offset") row.unit = " px";
                     else if (source.id == "seek_seconds" || source.id == "shoulder_seek_seconds") row.unit = " s";
                 } else settings.add_action(index, translated(source.label));
                 }
@@ -2066,7 +2084,40 @@ struct HomeUi::Impl {
             const float delay = sign == std::string::npos ? 0 : number(app.m_delay.substr(sign));
             subtitle_delay.set_value(delay);
             subtitle_delay.set_active(delay_focus > 0);
+            if (sub_settings.row_count() == 0) rebuild_sub_settings();
+            sub_settings.set_bounds(audio.bounds());
+            const auto& prefs = app.settings();
+            sub_settings.set_choice(0, prefs.sub_size == "sub-s" ? 0 : prefs.sub_size == "sub-l" ? 2 : 1);
+            sub_settings.set_slider(1, static_cast<float>(prefs.sub_vertical_offset));
+            sub_settings.set_slider(2, delay);
+            sub_settings.set_slider(3, static_cast<float>(prefs.sub_background_opacity));
+            sub_settings.set_choice(4, prefs.sub_color == "yellow" ? 1 : prefs.sub_color == "green" ? 2 : prefs.sub_color == "cyan" ? 3 : 0);
+            sub_settings.set_choice(5, prefs.sub_effect == "none" ? 0 : prefs.sub_effect == "outline" ? 1 : prefs.sub_effect == "raised" ? 3 : prefs.sub_effect == "depressed" ? 4 : 2);
+            sub_settings.set_choice(6, prefs.sub_font == "serif" ? 1 : prefs.sub_font == "mono" ? 2 : 0);
+            sub_settings.set_active(app.m_col == 2 && delay_focus <= 0);
+            sub_settings.style.highlight.kind = app.m_col == 2 && delay_focus <= 0
+                                              ? ui::HighlightKind::ring : ui::HighlightKind::none;
         } else if (tracks.is_open()) tracks.close(pending);
+    }
+
+    void rebuild_sub_settings() {
+        sub_settings.clear();
+        sub_settings.add_choice(0, tr("Dimensione", "Size"),
+            {tr("Piccola", "Small"), tr("Media", "Medium"), tr("Grande", "Large")}, 1);
+        sub_settings.add_slider(1, tr("Posizione verticale", "Vertical position"), 0, -160, 80, 10).unit = " px";
+        auto& delay_row = sub_settings.add_slider(2, tr("Ritardo", "Delay"), 0, -10.0f, 10.0f, 0.25f);
+        delay_row.format = [](float value) {
+            char formatted[48];
+            std::snprintf(formatted, sizeof(formatted), "%+.2f s", static_cast<double>(value));
+            return std::string(formatted);
+        };
+        sub_settings.add_slider(3, tr("Opacità sfondo", "Background opacity"), 70, 0, 100, 5).unit = " %";
+        sub_settings.add_choice(4, tr("Colore", "Color"),
+            {tr("Bianco", "White"), tr("Giallo", "Yellow"), tr("Verde", "Green"), tr("Ciano", "Cyan")}, 0);
+        sub_settings.add_choice(5, tr("Effetto", "Effect"),
+            {tr("Nessuno", "None"), tr("Contorno", "Outline"), tr("Ombra", "Shadow"), tr("Rilievo", "Raised"), tr("Inciso", "Depressed")}, 2);
+        sub_settings.add_choice(6, "Font", {"DejaVu Sans", "DejaVu Serif", "DejaVu Sans Mono"}, 0);
+        sub_settings.enter();
     }
 
     void update(const App& app, float dt) {
@@ -2084,10 +2135,12 @@ struct HomeUi::Impl {
             const std::array<const char*, 5> en{{"Home", "Discover", "Library", "Downloads", "Settings"}};
             for (std::size_t i = 0; i < entries.size(); ++i) entries[i].label = italian() ? it[i] : en[i];
             nav.set_tabs(std::move(entries));
-            std::vector<ui::TabItem> tabs(2);
+            std::vector<ui::TabItem> tabs(3);
             tabs[0].label = "Audio";
             tabs[1].label = tr("Sottotitoli", "Subtitles");
+            tabs[2].label = tr("Stile", "Style");
             track_tabs.set_tabs(std::move(tabs));
+            rebuild_sub_settings();
             last_language = app.ui_language;
         }
         apply_theme(app.ui_high_contrast, app.ui_reduced_motion);
@@ -2264,7 +2317,7 @@ struct HomeUi::Impl {
         directories.update(dt); directory_path.update(dt); directory_spinner.update(dt); directory_move.update(dt);
         season.update(dt); detail_library.update(dt); sources.update(dt); episodes.update(dt); streams.update(dt);
         choices.update(dt); audio.update(dt); subtitles.update(dt);
-        track_tabs.update(dt); subtitle_delay.update(dt); media.update(dt);
+        track_tabs.update(dt); subtitle_delay.update(dt); sub_settings.update(dt); media.update(dt);
         work.update(dt); launch_work.update(dt); spinner.update(dt); launch_spinner.update(dt);
         playback_spinner.update(dt); empty.update(dt);
         dropdown.update(dt); login_retry.update(dt);
@@ -2393,9 +2446,26 @@ struct HomeUi::Impl {
                     step.nav = input_frame.is_pressed(Action::jump_prev) ? Direction::left : Direction::right;
                     subtitle_delay.handle(step, feedback);
                     delay_focus = 1.4f;
-                } else if (input_frame.nav == Direction::left || input_frame.nav == Direction::right ||
-                           input_frame.is_pressed(Action::page_prev) || input_frame.is_pressed(Action::page_next)) {
-                    const int direction = input_frame.nav == Direction::left || input_frame.is_pressed(Action::page_prev) ? -1 : 1;
+                } else if (input_frame.is_pressed(Action::page_prev) || input_frame.is_pressed(Action::page_next)) {
+                    const int direction = input_frame.is_pressed(Action::page_prev) ? -1 : 1;
+                    track_tabs.step(direction, input_frame, feedback);
+                    delay_focus = 0;
+                } else if (app.m_col == 2) {
+                    delay_focus = 0;
+                    const Event event = sub_settings.handle(input_frame, feedback);
+                    if (event == Event::changed) {
+                        const int id = sub_settings.changed_id();
+                        if (id == 0) app.set_subtitle_setting("subtitle_size", static_cast<float>(sub_settings.choice_index(0)));
+                        else if (id == 1) app.set_subtitle_setting("subtitle_vertical_offset", sub_settings.slider_value(1));
+                        else if (id == 2) app.set_subtitle_setting("subtitle_delay", sub_settings.slider_value(2));
+                        else if (id == 3) app.set_subtitle_setting("subtitle_background_opacity", sub_settings.slider_value(3));
+                        else if (id == 4) app.set_subtitle_setting("subtitle_color", static_cast<float>(sub_settings.choice_index(4)));
+                        else if (id == 5) app.set_subtitle_setting("subtitle_effect", static_cast<float>(sub_settings.choice_index(5)));
+                        else if (id == 6) app.set_subtitle_setting("subtitle_font", static_cast<float>(sub_settings.choice_index(6)));
+                    }
+                    if (input_frame.nav != Direction::none || input_frame.is_pressed(Action::confirm)) return;
+                } else if (input_frame.nav == Direction::left || input_frame.nav == Direction::right) {
+                    const int direction = input_frame.nav == Direction::left ? -1 : 1;
                     track_tabs.step(direction, input_frame, feedback);
                     delay_focus = 0;
                 } else {
@@ -2883,7 +2953,8 @@ struct HomeUi::Impl {
                 c.list.bordered_rect(preview,15,theme.surface.with_alpha(0),1,theme.outline);
                 c.list.push_clip(preview.inset(8));
                 paint_caption(c, app, tr("Ogni storia merita\nla sua voce.", "Every story deserves\nits own voice."),
-                              preview.cx(), preview.y + 145, preview.w - 32, .75f);
+                              preview.cx(), preview.y + 145 + float(app.settings().sub_vertical_offset) * 0.2f,
+                              preview.w - 32, .75f);
                 c.list.pop_clip();
             }
         }
@@ -3098,7 +3169,11 @@ struct HomeUi::Impl {
                     tr("Nessuna traccia audio selezionabile.", "No selectable audio track."),
                     area.x + 18, area.y + 139, 27, area.w - 36, 36, theme.text_muted, 3);
             } else audio.draw(c);
-        } else subtitles.draw(c);
+        } else if (model->m_col == 1) {
+            subtitles.draw(c);
+        } else {
+            sub_settings.draw(c);
+        }
         c.list.line(area.x, area.y + area.h - 134, area.x + area.w, area.y + area.h - 134, 1, theme.outline);
         subtitle_delay.draw(c);
     }
@@ -3124,6 +3199,10 @@ struct HomeUi::Impl {
         const auto wrapped = face.font->wrap(value, size, max_width);
         const int count = std::min(4, static_cast<int>(wrapped.size()));
         if (count == 0) return;
+        float min_bottom = static_cast<float>(count - 1) * line + face.font->ascent(size) + 10.0f * scale + 8.0f;
+        const float max_bottom = 1080.0f - (face.font->descent(size) + 10.0f * scale + 8.0f);
+        if (min_bottom > max_bottom) min_bottom = max_bottom;
+        bottom = std::clamp(bottom, min_bottom, max_bottom);
         const float first = bottom - static_cast<float>(count - 1) * line;
         float width = 0;
         for (int i = 0; i < count; ++i)
@@ -3161,7 +3240,9 @@ struct HomeUi::Impl {
     }
     void paint_subtitles(Canvas& c, const App& app) const {
         if (sub_text.empty()) return;
-        const float bottom = app.menu_visible ? 966.0f : watch_alpha.value > .2f ? 762.0f : 982.0f;
+        const float target = 982.0f + float(app.settings().sub_vertical_offset);
+        const float bottom = (!app.menu_visible && watch_alpha.value > .2f)
+            ? std::min(762.0f, target) : target;
         paint_caption(c, app, sub_text, 960, bottom, 1600);
     }
     void paint_playback_bar(Canvas& c, const App& app) const {
@@ -3317,11 +3398,18 @@ struct HomeUi::Impl {
         } else if (app.launch_visible) {
             hint_row(c, theme, {{circle, tr("Annulla", "Cancel")}});
         } else if (app.watching()) {
-            if (app.menu_visible)
-                hint_row(c, theme, {{ui::Button::l1, tr("Audio / sottotitoli", "Audio / subtitles"), ui::Button::r1},
-                                    {cross, tr("Seleziona", "Select")},
-                                    {ui::Button::l2, tr("Ritardo", "Delay"), ui::Button::r2},
-                                    {circle, tr("Chiudi", "Close")}}, kFooter, 96, kWidth, true);
+            if (app.menu_visible) {
+                if (app.m_col == 2)
+                    hint_row(c, theme, {{ui::Button::l1, tr("Schede", "Tabs"), ui::Button::r1},
+                                        {dpad, tr("Regola", "Adjust")},
+                                        {ui::Button::l2, tr("Ritardo", "Delay"), ui::Button::r2},
+                                        {circle, tr("Chiudi", "Close")}}, kFooter, 96, kWidth, true);
+                else
+                    hint_row(c, theme, {{ui::Button::l1, tr("Audio / sottotitoli", "Audio / subtitles"), ui::Button::r1},
+                                        {cross, tr("Seleziona", "Select")},
+                                        {ui::Button::l2, tr("Ritardo", "Delay"), ui::Button::r2},
+                                        {circle, tr("Chiudi", "Close")}}, kFooter, 96, kWidth, true);
+            }
             // The ordinary playback legend is drawn inside the transport's
             // single glass panel by paint_playback_bar().
         } else if (app.view == "detail") {

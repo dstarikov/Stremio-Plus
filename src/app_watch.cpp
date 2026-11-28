@@ -725,10 +725,12 @@ void App::watch_button(Btn b) {
 		break;
 	case Btn::L2:
 		w_sub_delay_ -= 0.25;
+		settings_.subtitle_offset_ms = std::clamp(int(std::lround(w_sub_delay_ * 1000.0)), -10000, 10000);
 		dlog("Subtitle delay: %d ms", int(std::lround(w_sub_delay_ * 1000)));
 		break;
 	case Btn::R2:
 		w_sub_delay_ += 0.25;
+		settings_.subtitle_offset_ms = std::clamp(int(std::lround(w_sub_delay_ * 1000.0)), -10000, 10000);
 		dlog("Subtitle delay: %d ms", int(std::lround(w_sub_delay_ * 1000)));
 		break;
 	default: break;
@@ -768,9 +770,14 @@ void App::watch_build_menu() {
 void App::watch_menu_button(Btn b) {
 	switch (b) {
 	case Btn::Left:
-	case Btn::L1: m_col = 0; break;
+		if (m_col == 1) m_col = 0;
+		break;
 	case Btn::Right:
-	case Btn::R1: m_col = 1; break;
+		if (m_col == 0) m_col = 1;
+		else if (m_col == 1) m_col = 2;
+		break;
+	case Btn::L1: m_col = (m_col + 2) % 3; break;
+	case Btn::R1: m_col = (m_col + 1) % 3; break;
 	case Btn::Up:
 		if (m_col == 0 && m_audio_sel > 0) m_audio_sel--;
 		if (m_col == 1 && m_sub_sel > 0) m_sub_sel--;
@@ -784,12 +791,18 @@ void App::watch_menu_button(Btn b) {
 			auto tracks = player_.audio_tracks();
 			if (m_audio_sel < int(tracks.size())) player_.select_audio(tracks[m_audio_sel].stream);
 			for (size_t i = 0; i < m_audio.size(); i++) m_audio[i].active = int(i) == m_audio_sel;
-		} else {
+		} else if (m_col == 1) {
 			watch_select_sub(m_sub_sel - 1);
 		}
 		break;
-	case Btn::L2: w_sub_delay_ -= 0.25; break;
-	case Btn::R2: w_sub_delay_ += 0.25; break;
+	case Btn::L2:
+		w_sub_delay_ -= 0.25;
+		settings_.subtitle_offset_ms = std::clamp(int(std::lround(w_sub_delay_ * 1000.0)), -10000, 10000);
+		break;
+	case Btn::R2:
+		w_sub_delay_ += 0.25;
+		settings_.subtitle_offset_ms = std::clamp(int(std::lround(w_sub_delay_ * 1000.0)), -10000, 10000);
+		break;
 	case Btn::Circle:
 	case Btn::Options:
 	case Btn::Touchpad:

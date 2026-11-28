@@ -161,6 +161,8 @@ void App::load_settings() {
 		settings_.sub_effect = known("subtitle_effect", "shadow", {"none", "outline", "shadow", "raised", "depressed"});
 		settings_.sub_font = known("subtitle_font", "sans", {"sans", "serif", "mono"});
 		settings_.sub_background_opacity = std::clamp(int(jnum(j, "subtitle_background_opacity", 70)), 0, 100);
+		const double sub_voff = jnum(j, "subtitle_vertical_offset", 0);
+		settings_.sub_vertical_offset = std::isfinite(sub_voff) ? std::clamp(int(std::lround(sub_voff)), -160, 80) : 0;
 		settings_.audio_langs = jstr(j, "audio_languages", settings_.audio_langs);
 		settings_.autoplay_next = jbool(j, "autoplay_next", settings_.autoplay_next);
 		const double next_delay = jnum(j, "next_episode_delay_seconds", 15);
@@ -273,6 +275,7 @@ void App::flush_settings(bool synchronous) {
         {"subtitle_size", settings_.sub_size}, {"audio_languages", settings_.audio_langs},
         {"subtitle_color", settings_.sub_color}, {"subtitle_effect", settings_.sub_effect},
         {"subtitle_font", settings_.sub_font}, {"subtitle_background_opacity", settings_.sub_background_opacity},
+        {"subtitle_vertical_offset", settings_.sub_vertical_offset},
         {"autoplay_next", settings_.autoplay_next}, {"extra_addons", settings_.extra_addons},
         {"next_episode_delay_seconds", settings_.next_episode_delay_seconds},
         {"auth_key", settings_.auth_key}, {"user_email", settings_.user_email},
