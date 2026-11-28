@@ -561,11 +561,93 @@ struct AppProtocolTest {
         app.on_button(Btn::Up); app.on_button(Btn::Circle); app.on_button(Btn::Circle);
         expect(!app.watching_ && !app.menu_visible, "Circle exits playback only after controls are already hidden");
     }
+    static void continue_watching_persistence(App& app) {
+        const Item older = media("movie:older");
+        json older_li = library_item(older, 180000);
+        older_li["state"]["lastWatched"] = "2025-01-01T00:00:00.000Z";
+        app.library_[older.id] = older_li;
+        remote[app.settings_.auth_key][older.id] = older_li;
+
+        // Previously removed from library/Continue Watching (removed: true, temp: false).
+        const Item removed_series = media("series:removed", "series");
+        json removed_li = library_item(removed_series, 0);
+        removed_li["removed"] = true;
+        removed_li["temp"] = false;
+        removed_li["state"]["lastWatched"] = "2024-01-01T00:00:00.000Z";
+        app.library_[removed_series.id] = removed_li;
+        remote[app.settings_.auth_key][removed_series.id] = removed_li;
+
+        app.view = "home"; app.zone = "content";
+        app.w_offline_ = false;
+        app.w_item_ = removed_series;
+        app.w_video_id_ = "series:removed:1:3";
+        app.watching_ = true;
+        app.w_started_ = true;
+        app.w_ended_handled_ = false;
+        app.w_last_saved_pos_ = 0;
+        app.w_observed_position_ = 240;
+        app.w_observed_duration_ = 1800;
+        write_reply(true, true);
+        app.watch_stop(false);
+        idle(app);
+
+        auto cw = app.continue_watching();
+        expect(!cw.empty() && cw[0].id == removed_series.id && cw[0].video_id == "series:removed:1:3",
+               "watching a previously removed series puts it at index 0 of Continue Watching immediately");
+        expect(!app.in_library(removed_series.id) && jbool(app.library_[removed_series.id], "temp"),
+               "watching a previously removed item marks it temporary without re-adding to library");
+        expect(!app.home_rows.empty() && app.home_rows[0].continue_watching &&
+               !app.home_rows[0].cards.empty() && app.home_rows[0].cards[0].title == removed_series.name &&
+               !app.board_[0].items.empty() && app.board_[0].items[0].id == removed_series.id,
+               "home Continue Watching row reflects the newly watched item at index 0");
+
+        // Reload on a fresh App instance (simulating app restart while signed in).
+        App restarted;
+        restarted.data_dir_ = app.data_dir_;
+        restarted.settings_.auth_key = app.settings_.auth_key;
+        restarted.load_progress();
+        restarted.load_library();
+        idle(restarted);
+        auto cw_restarted = restarted.continue_watching();
+        expect(!cw_restarted.empty() && cw_restarted[0].id == removed_series.id &&
+               cw_restarted[0].video_id == "series:removed:1:3" && cw_restarted[0].offset == 240,
+               "previously removed item persists at index 0 of Continue Watching after restart");
+
+        // Signed-out watching of a movie persists in progress_ and appears at index 0 after restart.
+        App signed_out;
+        signed_out.data_dir_ = app.data_dir_;
+        signed_out.settings_.auth_key.clear();
+        signed_out.progress_.clear();
+        const Item local_movie = media("movie:signedout");
+        signed_out.w_offline_ = false;
+        signed_out.w_item_ = local_movie;
+        signed_out.w_video_id_ = local_movie.id;
+        signed_out.watching_ = true;
+        signed_out.w_started_ = true;
+        signed_out.w_ended_handled_ = false;
+        signed_out.w_last_saved_pos_ = 0;
+        signed_out.w_observed_position_ = 300;
+        signed_out.w_observed_duration_ = 5400;
+        signed_out.watch_stop(false);
+        auto cw_out = signed_out.continue_watching();
+        expect(!cw_out.empty() && cw_out[0].id == local_movie.id && cw_out[0].offset == 300,
+               "signed-out movie watching appears at index 0 of Continue Watching");
+
+        App signed_out_restarted;
+        signed_out_restarted.data_dir_ = app.data_dir_;
+        signed_out_restarted.settings_.auth_key.clear();
+        signed_out_restarted.load_progress();
+        auto cw_out_restarted = signed_out_restarted.continue_watching();
+        expect(!cw_out_restarted.empty() && cw_out_restarted[0].id == local_movie.id &&
+               cw_out_restarted[0].offset == 300,
+               "signed-out movie watching persists at index 0 of Continue Watching after restart");
+    }
     static void run(const std::string& directory) {
         App app; prepare(app, directory);
         try {
             initial_library_load(app); cover_routes(app); progress_separation(app); failures_and_accounts(app);
-            series(app); complete_series_metadata(app); provider_sources(app); usable_sources_only(app); player(app); idle(app);
+            series(app); complete_series_metadata(app); provider_sources(app); usable_sources_only(app); player(app);
+            continue_watching_persistence(app); idle(app);
             expect(unexpected_http == 0, "all interaction regressions performed zero real HTTP requests");
         } catch (...) {
             for (auto& value : all_replies) value->release();
