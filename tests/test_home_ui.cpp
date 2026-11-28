@@ -434,6 +434,17 @@ int main(int argc, char** argv) {
     check(app.m_col == 3 && app.settings().video_sharpening == 10, "Right on Sharpening (CAS) increases by 10%");
     send(D::left);
     check(app.m_col == 3 && app.settings().video_sharpening == 0, "Left on Sharpening (CAS) restores 0%");
+    send(D::down);
+    send(D::right);
+    check(app.m_col == 3 && app.w_video_compare == "off", "Right on Split compare selects Original");
+    send(D::down);
+    send(D::right);
+    check(app.m_col == 3 && app.w_video_split_pct == 55, "Right on Split position increases to 55%");
+    send(D::left);
+    check(app.m_col == 3 && app.w_video_split_pct == 50, "Left on Split position restores 50%");
+    send(D::up);
+    send(D::left);
+    check(app.m_col == 3 && app.w_video_compare == "none", "Left on Split compare restores Off");
     send(D::none, A::page_next);
     check(app.m_col == 0 && app.menu_visible, "R1 wraps from Video tab back to Audio");
     send(D::none, A::page_prev);

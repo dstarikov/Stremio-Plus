@@ -193,129 +193,34 @@ void main() {
 }
 )GLSL";
 
-// Anime4K Pass 1: Clamp Highlights + Deblur / Local Contrast Restore.
-constexpr const char* kAnime4kRestoreFrag = R"GLSL(
+// Simple texture copy for split-screen snapshot isolation.
+constexpr const char* kCopyFrag = R"GLSL(
 in vec2 uv;
 out vec4 color;
 uniform sampler2D u_tex;
-uniform vec2 u_src_size;
-uniform float u_strength;
-
-float luma(vec3 c) {
-    return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
 
 void main() {
-    vec2 t = 1.0 / u_src_size;
-    vec3 mc = texture(u_tex, uv).rgb;
-    vec3 n  = texture(u_tex, uv + vec2( 0.0, -t.y)).rgb;
-    vec3 s  = texture(u_tex, uv + vec2( 0.0,  t.y)).rgb;
-    vec3 w  = texture(u_tex, uv + vec2(-t.x,  0.0)).rgb;
-    vec3 e  = texture(u_tex, uv + vec2( t.x,  0.0)).rgb;
-    vec3 nw = texture(u_tex, uv + vec2(-t.x, -t.y)).rgb;
-    vec3 ne = texture(u_tex, uv + vec2( t.x, -t.y)).rgb;
-    vec3 sw = texture(u_tex, uv + vec2(-t.x,  t.y)).rgb;
-    vec3 se = texture(u_tex, uv + vec2( t.x,  t.y)).rgb;
-
-    // Clamp highlights to suppress overshoot haloing on bright anime edges.
-    vec3 blur = (n + s + w + e) * 0.15 + (nw + ne + sw + se) * 0.05 + mc * 0.2;
-    vec3 mn = min(min(min(n, s), min(w, e)), mc);
-    vec3 mx = max(max(max(n, s), max(w, e)), mc);
-
-    float lc = luma(mc);
-    float lb = luma(blur);
-    vec3 restored = mc + (mc - blur) * u_strength * (1.0 - smoothstep(0.78, 0.98, lc));
-    // Push toward local min/max along strong edges for crisp deblur.
-    vec3 edge_push = abs(lc - lb) > 0.04 ? mix(restored, lc < lb ? mn : mx, u_strength * 0.35) : restored;
-    color = vec4(clamp(edge_push, mn * 0.95, min(mx * 1.02, vec3(1.0))), 1.0);
+    color = texture(u_tex, uv);
 }
 )GLSL";
 
-// Anime4K Pass 2: Sobel Gradient Edge-Thinning & Line Sharpening.
-constexpr const char* kAnime4kThinFrag = R"GLSL(
+// Split-screen comparison shader with 2px vertical divider line.
+constexpr const char* kSplitCompareFrag = R"GLSL(
 in vec2 uv;
 out vec4 color;
-uniform sampler2D u_tex;
-uniform vec2 u_src_size;
-uniform float u_strength;
-
-float luma(vec3 c) {
-    return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
+uniform sampler2D u_left_tex;
+uniform sampler2D u_right_tex;
+uniform float u_split;
+uniform float u_texel_x;
 
 void main() {
-    vec2 t = 1.0 / u_src_size;
-    vec3 mc = texture(u_tex, uv).rgb;
-    vec3 n  = texture(u_tex, uv + vec2( 0.0, -t.y)).rgb;
-    vec3 s  = texture(u_tex, uv + vec2( 0.0,  t.y)).rgb;
-    vec3 w  = texture(u_tex, uv + vec2(-t.x,  0.0)).rgb;
-    vec3 e  = texture(u_tex, uv + vec2( t.x,  0.0)).rgb;
-    vec3 nw = texture(u_tex, uv + vec2(-t.x, -t.y)).rgb;
-    vec3 ne = texture(u_tex, uv + vec2( t.x, -t.y)).rgb;
-    vec3 sw = texture(u_tex, uv + vec2(-t.x,  t.y)).rgb;
-    vec3 se = texture(u_tex, uv + vec2( t.x,  t.y)).rgb;
-
-    float ln = luma(n), ls = luma(s), lw = luma(w), le = luma(e);
-    float lnw = luma(nw), lne = luma(ne), lsw = luma(sw), lse = luma(se);
-
-    // Sobel gradient of luminance.
-    float gx = (lne + 2.0 * le + lse) - (lnw + 2.0 * lw + lsw);
-    float gy = (lsw + 2.0 * ls + lse) - (lnw + 2.0 * ln + lne);
-    float grad = sqrt(gx * gx + gy * gy);
-
-    vec2 dir = grad > 1e-4 ? vec2(gx, gy) / grad : vec2(0.0);
-    // Sample along gradient to push dark anime lines thinner and sharpen transitions.
-    vec3 fwd = texture(u_tex, uv + dir * t).rgb;
-    vec3 bwd = texture(u_tex, uv - dir * t).rgb;
-    vec3 darker = luma(fwd) < luma(bwd) ? fwd : bwd;
-    vec3 lighter = luma(fwd) < luma(bwd) ? bwd : fwd;
-
-    float edge_w = clamp(grad * u_strength, 0.0, 0.65);
-    vec3 res = mix(mc, mix(darker, lighter, step(luma(mc), 0.5 * (luma(fwd) + luma(bwd)))), edge_w);
-    vec3 mn = min(min(min(n, s), min(w, e)), mc);
-    vec3 mx = max(max(max(n, s), max(w, e)), mc);
-    color = vec4(clamp(res, mn, mx), 1.0);
-}
-)GLSL";
-
-// Anime4K Pass 3: Directional Edge-Aware 2x/Target Upscale.
-constexpr const char* kAnime4kUpscaleFrag = R"GLSL(
-in vec2 uv;
-out vec4 color;
-uniform sampler2D u_tex;
-uniform vec2 u_src_size;
-uniform float u_strength;
-
-float luma(vec3 c) {
-    return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
-
-void main() {
-    vec2 t = 1.0 / u_src_size;
-    vec2 pp = uv * u_src_size - 0.5;
-    vec2 fp = floor(pp);
-    vec2 f = pp - fp;
-    vec2 base = (fp + 0.5) * t;
-
-    vec3 c00 = texture(u_tex, base).rgb;
-    vec3 c10 = texture(u_tex, base + vec2(t.x, 0.0)).rgb;
-    vec3 c01 = texture(u_tex, base + vec2(0.0, t.y)).rgb;
-    vec3 c11 = texture(u_tex, base + vec2(t.x, t.y)).rgb;
-
-    // Diagonal edge detection on 2x2 cell.
-    float d_diag1 = abs(luma(c00) - luma(c11));
-    float d_diag2 = abs(luma(c10) - luma(c01));
-    vec3 bil = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
-
-    // Directional sharpening along the dominant edge.
-    vec3 dir_sample = d_diag1 < d_diag2 ? mix(c00, c11, 0.5 * (f.x + f.y))
-                                        : mix(c10, c01, 0.5 * ((1.0 - f.x) + f.y));
-    float ani = clamp(abs(d_diag1 - d_diag2) * 3.5 * u_strength, 0.0, 0.75);
-    vec3 res = mix(bil, dir_sample, ani);
-
-    vec3 mn = min(min(c00, c10), min(c01, c11));
-    vec3 mx = max(max(c00, c10), max(c01, c11));
-    color = vec4(clamp(res, mn, mx), 1.0);
+    if (abs(uv.x - u_split) <= u_texel_x) {
+        color = vec4(1.0, 1.0, 1.0, 1.0);
+    } else if (uv.x < u_split) {
+        color = texture(u_left_tex, uv);
+    } else {
+        color = texture(u_right_tex, uv);
+    }
 }
 )GLSL";
 
@@ -364,14 +269,71 @@ GLenum drain_gl_errors() {
     return first;
 }
 
+std::vector<std::string> anime4k_chain(const std::string& dir, VideoUpscaler::UpscalerMode mode) {
+    using M = VideoUpscaler::UpscalerMode;
+    auto p = [&](const char* file) {
+        if (dir.empty()) return std::string(file);
+        if (dir.back() == '/' || dir.back() == '\\') return dir + file;
+        return dir + "/" + file;
+    };
+    const std::string clamp_hl = p("Anime4K_Clamp_Highlights.glsl");
+    const std::string down_x2  = p("Anime4K_AutoDownscalePre_x2.glsl");
+    const std::string down_x4  = p("Anime4K_AutoDownscalePre_x4.glsl");
+    const std::string rest_s   = p("Anime4K_Restore_CNN_S.glsl");
+    const std::string rest_m   = p("Anime4K_Restore_CNN_M.glsl");
+    const std::string rest_vl  = p("Anime4K_Restore_CNN_VL.glsl");
+    const std::string soft_s   = p("Anime4K_Restore_CNN_Soft_S.glsl");
+    const std::string soft_m   = p("Anime4K_Restore_CNN_Soft_M.glsl");
+    const std::string soft_vl  = p("Anime4K_Restore_CNN_Soft_VL.glsl");
+    const std::string up_s     = p("Anime4K_Upscale_CNN_x2_S.glsl");
+    const std::string up_m     = p("Anime4K_Upscale_CNN_x2_M.glsl");
+    const std::string up_vl    = p("Anime4K_Upscale_CNN_x2_VL.glsl");
+    const std::string updn_m   = p("Anime4K_Upscale_Denoise_CNN_x2_M.glsl");
+    const std::string updn_vl  = p("Anime4K_Upscale_Denoise_CNN_x2_VL.glsl");
+
+    switch (mode) {
+    case M::A4kAFast:  return {clamp_hl, rest_m, up_m, down_x2, down_x4, up_s};
+    case M::A4kBFast:  return {clamp_hl, soft_m, up_m, down_x2, down_x4, up_s};
+    case M::A4kCFast:  return {clamp_hl, updn_m, down_x2, down_x4, up_s};
+    case M::A4kAAFast: return {clamp_hl, rest_m, up_m, down_x2, down_x4, rest_s, up_s};
+    case M::A4kBBFast: return {clamp_hl, soft_m, up_m, down_x2, down_x4, soft_s, up_s};
+    case M::A4kCAFast: return {clamp_hl, updn_m, down_x2, down_x4, rest_s, up_s};
+    case M::A4kAHq:    return {clamp_hl, rest_vl, up_vl, down_x2, down_x4, up_m};
+    case M::A4kBHq:    return {clamp_hl, soft_vl, up_vl, down_x2, down_x4, up_m};
+    case M::A4kCHq:    return {clamp_hl, updn_vl, down_x2, down_x4, up_m};
+    case M::A4kAAHq:   return {clamp_hl, rest_vl, up_vl, down_x2, down_x4, rest_m, up_m};
+    case M::A4kBBHq:   return {clamp_hl, soft_vl, up_vl, down_x2, down_x4, soft_m, up_m};
+    case M::A4kCAHq:   return {clamp_hl, updn_vl, down_x2, down_x4, rest_m, up_m};
+    default:           return {};
+    }
+}
+
 } // namespace
 
 VideoUpscaler::UpscalerMode VideoUpscaler::parse_mode(const std::string& name) {
     if (name == "lanczos") return UpscalerMode::Lanczos;
     if (name == "fsr1") return UpscalerMode::Fsr1;
-    if (name == "anime4k_fast") return UpscalerMode::Anime4kFast;
-    if (name == "anime4k_hq") return UpscalerMode::Anime4kHq;
+    if (name == "a4k_a_fast" || name == "anime4k_fast") return UpscalerMode::A4kAFast;
+    if (name == "a4k_b_fast") return UpscalerMode::A4kBFast;
+    if (name == "a4k_c_fast") return UpscalerMode::A4kCFast;
+    if (name == "a4k_aa_fast") return UpscalerMode::A4kAAFast;
+    if (name == "a4k_bb_fast") return UpscalerMode::A4kBBFast;
+    if (name == "a4k_ca_fast") return UpscalerMode::A4kCAFast;
+    if (name == "a4k_a_hq" || name == "anime4k_hq") return UpscalerMode::A4kAHq;
+    if (name == "a4k_b_hq") return UpscalerMode::A4kBHq;
+    if (name == "a4k_c_hq") return UpscalerMode::A4kCHq;
+    if (name == "a4k_aa_hq") return UpscalerMode::A4kAAHq;
+    if (name == "a4k_bb_hq") return UpscalerMode::A4kBBHq;
+    if (name == "a4k_ca_hq") return UpscalerMode::A4kCAHq;
     return UpscalerMode::Off;
+}
+
+bool VideoUpscaler::is_anime4k(UpscalerMode mode) {
+    return mode >= UpscalerMode::A4kAFast && mode <= UpscalerMode::A4kCAHq;
+}
+
+void VideoUpscaler::set_shader_dir(const std::string& dir) {
+    shader_dir_ = dir;
 }
 
 VideoUpscaler::~VideoUpscaler() {
@@ -393,8 +355,11 @@ void VideoUpscaler::release_target(Target& t) {
 }
 
 void VideoUpscaler::release() {
+    a4k_runner_.release();
     release_target(targets_[0]);
     release_target(targets_[1]);
+    release_target(compare_left_target_);
+    release_target(compare_out_target_);
     auto del_prog = [](ProgramSlot& s) {
         if (s.id) {
             glDeleteProgram(s.id);
@@ -405,10 +370,9 @@ void VideoUpscaler::release() {
     del_prog(prog_lanczos_h_);
     del_prog(prog_lanczos_v_);
     del_prog(prog_fsr1_);
-    del_prog(prog_a4k_restore_);
-    del_prog(prog_a4k_thin_);
-    del_prog(prog_a4k_upscale_);
     del_prog(prog_cas_);
+    del_prog(prog_copy_);
+    del_prog(prog_split_compare_);
     if (vao_) {
         glDeleteVertexArrays(1, &vao_);
         vao_ = 0;
@@ -436,10 +400,9 @@ bool VideoUpscaler::ensure_program(ProgramSlot& slot, const char* label, const c
     return true;
 }
 
-bool VideoUpscaler::ensure_target(int index, int w, int h, uint32_t internal_format) {
+bool VideoUpscaler::ensure_target(Target& t, int w, int h, uint32_t internal_format) {
     w = std::clamp(w, 1, kMaxWidth);
     h = std::clamp(h, 1, kMaxHeight);
-    Target& t = targets_[index];
     if (t.fbo && t.tex && t.w == w && t.h == h && t.internal_format == internal_format) {
         return true;
     }
@@ -478,8 +441,8 @@ bool VideoUpscaler::ensure_target(int index, int w, int h, uint32_t internal_for
     return true;
 }
 
-void VideoUpscaler::draw_pass(uint32_t program, uint32_t in_tex, int target_idx, int out_w, int out_h) {
-    glBindFramebuffer(GL_FRAMEBUFFER, targets_[target_idx].fbo);
+void VideoUpscaler::draw_pass(uint32_t program, uint32_t in_tex, Target& target, int out_w, int out_h) {
+    glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
     glViewport(0, 0, out_w, out_h);
     glUseProgram(program);
     glActiveTexture(GL_TEXTURE0);
@@ -487,6 +450,89 @@ void VideoUpscaler::draw_pass(uint32_t program, uint32_t in_tex, int target_idx,
     glUniform1i(glGetUniformLocation(program, "u_tex"), 0);
     glBindVertexArray(vao_);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+uint32_t VideoUpscaler::run_pipeline(uint32_t src_tex, int src_w, int src_h, int dst_w, int dst_h,
+                                     UpscalerMode mode, int sharpening_pct, bool hdr_pq,
+                                     int& cur_w_out, int& cur_h_out) {
+    sharpening_pct = std::clamp(sharpening_pct, 0, 100);
+    dst_w = std::clamp(dst_w, 1, kMaxWidth);
+    dst_h = std::clamp(dst_h, 1, kMaxHeight);
+    const int capped_src_h = std::min(src_h, kMaxHeight);
+
+    const bool need_upscale = (src_w < dst_w || src_h < dst_h);
+    const bool run_stage1 = is_anime4k(mode) ||
+                            ((mode == UpscalerMode::Lanczos || mode == UpscalerMode::Fsr1) && need_upscale);
+    const bool run_stage2 = sharpening_pct > 0;
+
+    const uint32_t fmt = hdr_pq ? GL_RGB10_A2 : GL_RGBA8;
+    uint32_t cur_tex = src_tex;
+    int cur_w = src_w;
+    int cur_h = src_h;
+    int next_target = 0;
+
+    if (run_stage1) {
+        if (mode == UpscalerMode::Lanczos) {
+            if (ensure_program(prog_lanczos_h_, "Upscaler Lanczos H", kLanczosFrag) &&
+                ensure_program(prog_lanczos_v_, "Upscaler Lanczos V", kLanczosFrag) &&
+                ensure_target(targets_[0], dst_w, capped_src_h, fmt) &&
+                ensure_target(targets_[1], dst_w, dst_h, fmt)) {
+                glUseProgram(prog_lanczos_h_.id);
+                glUniform2f(glGetUniformLocation(prog_lanczos_h_.id, "u_src_size"), float(cur_w), float(cur_h));
+                glUniform2f(glGetUniformLocation(prog_lanczos_h_.id, "u_axis"), 1.0f, 0.0f);
+                draw_pass(prog_lanczos_h_.id, cur_tex, targets_[0], dst_w, capped_src_h);
+
+                glUseProgram(prog_lanczos_v_.id);
+                glUniform2f(glGetUniformLocation(prog_lanczos_v_.id, "u_src_size"), float(dst_w), float(capped_src_h));
+                glUniform2f(glGetUniformLocation(prog_lanczos_v_.id, "u_axis"), 0.0f, 1.0f);
+                draw_pass(prog_lanczos_v_.id, targets_[0].tex, targets_[1], dst_w, dst_h);
+
+                cur_tex = targets_[1].tex;
+                cur_w = dst_w;
+                cur_h = dst_h;
+                next_target = 0;
+            }
+        } else if (mode == UpscalerMode::Fsr1) {
+            if (ensure_program(prog_fsr1_, "Upscaler FSR1 EASU", kFsr1EasuFrag) &&
+                ensure_target(targets_[0], dst_w, dst_h, fmt)) {
+                glUseProgram(prog_fsr1_.id);
+                glUniform2f(glGetUniformLocation(prog_fsr1_.id, "u_src_size"), float(cur_w), float(cur_h));
+                draw_pass(prog_fsr1_.id, cur_tex, targets_[0], dst_w, dst_h);
+
+                cur_tex = targets_[0].tex;
+                cur_w = dst_w;
+                cur_h = dst_h;
+                next_target = 1;
+            }
+        } else if (is_anime4k(mode) && !shader_dir_.empty()) {
+            const auto chain = anime4k_chain(shader_dir_, mode);
+            const auto res = a4k_runner_.run_chain(cur_tex, cur_w, cur_h, dst_w, dst_h, chain, vao_);
+            if (res.ok && res.tex) {
+                cur_tex = res.tex;
+                cur_w = res.w;
+                cur_h = res.h;
+            }
+        }
+    }
+
+    if (run_stage2) {
+        const int cas_w = std::clamp(cur_w, 1, kMaxWidth);
+        const int cas_h = std::clamp(cur_h, 1, kMaxHeight);
+        if (ensure_program(prog_cas_, "Upscaler FidelityFX CAS", kCasFrag) &&
+            ensure_target(targets_[next_target], cas_w, cas_h, fmt)) {
+            glUseProgram(prog_cas_.id);
+            glUniform2f(glGetUniformLocation(prog_cas_.id, "u_src_size"), float(cur_w), float(cur_h));
+            glUniform1f(glGetUniformLocation(prog_cas_.id, "u_sharpness"), float(sharpening_pct) / 100.0f);
+            draw_pass(prog_cas_.id, cur_tex, targets_[next_target], cas_w, cas_h);
+            cur_tex = targets_[next_target].tex;
+            cur_w = cas_w;
+            cur_h = cas_h;
+        }
+    }
+
+    cur_w_out = cur_w;
+    cur_h_out = cur_h;
+    return cur_tex;
 }
 
 uint32_t VideoUpscaler::process(uint32_t src_tex, int src_w, int src_h, int dst_w, int dst_h,
@@ -502,11 +548,9 @@ uint32_t VideoUpscaler::process(uint32_t src_tex, int src_w, int src_h, int dst_
     sharpening_pct = std::clamp(sharpening_pct, 0, 100);
     dst_w = std::clamp(dst_w, 1, kMaxWidth);
     dst_h = std::clamp(dst_h, 1, kMaxHeight);
-    const int capped_src_w = std::min(src_w, kMaxWidth);
-    const int capped_src_h = std::min(src_h, kMaxHeight);
 
     const bool need_upscale = (src_w < dst_w || src_h < dst_h);
-    const bool run_stage1 = (mode == UpscalerMode::Anime4kFast || mode == UpscalerMode::Anime4kHq) ||
+    const bool run_stage1 = is_anime4k(mode) ||
                             ((mode == UpscalerMode::Lanczos || mode == UpscalerMode::Fsr1) && need_upscale);
     const bool run_stage2 = sharpening_pct > 0;
 
@@ -536,140 +580,125 @@ uint32_t VideoUpscaler::process(uint32_t src_tex, int src_w, int src_h, int dst_
     glDisable(GL_BLEND);
     glDisable(GL_FRAMEBUFFER_SRGB);
 
-    auto restore_state = [&]() {
-        glBindFramebuffer(GL_FRAMEBUFFER, GLuint(prev_fbo));
-        glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
-        glUseProgram(GLuint(prev_prog));
-        glBindVertexArray(GLuint(prev_vao));
-        glActiveTexture(GLenum(prev_active_tex));
-        if (was_scissor) glEnable(GL_SCISSOR_TEST);
-        if (was_depth) glEnable(GL_DEPTH_TEST);
-        if (was_blend) glEnable(GL_BLEND);
-        if (was_srgb) glEnable(GL_FRAMEBUFFER_SRGB);
-    };
+    int cur_w = src_w, cur_h = src_h;
+    uint32_t cur_tex = run_pipeline(src_tex, src_w, src_h, dst_w, dst_h, mode, sharpening_pct, hdr_pq, cur_w, cur_h);
 
-    const uint32_t fmt = hdr_pq ? GL_RGB10_A2 : GL_RGBA8;
-    uint32_t cur_tex = src_tex;
-    int cur_w = src_w;
-    int cur_h = src_h;
-    int next_target = 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, GLuint(prev_fbo));
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    glUseProgram(GLuint(prev_prog));
+    glBindVertexArray(GLuint(prev_vao));
+    glActiveTexture(GLenum(prev_active_tex));
+    if (was_scissor) glEnable(GL_SCISSOR_TEST);
+    if (was_depth) glEnable(GL_DEPTH_TEST);
+    if (was_blend) glEnable(GL_BLEND);
+    if (was_srgb) glEnable(GL_FRAMEBUFFER_SRGB);
 
-    if (run_stage1) {
-        if (mode == UpscalerMode::Lanczos) {
-            if (ensure_program(prog_lanczos_h_, "Upscaler Lanczos H", kLanczosFrag) &&
-                ensure_program(prog_lanczos_v_, "Upscaler Lanczos V", kLanczosFrag) &&
-                ensure_target(0, dst_w, capped_src_h, fmt) &&
-                ensure_target(1, dst_w, dst_h, fmt)) {
-                glUseProgram(prog_lanczos_h_.id);
-                glUniform2f(glGetUniformLocation(prog_lanczos_h_.id, "u_src_size"), float(cur_w), float(cur_h));
-                glUniform2f(glGetUniformLocation(prog_lanczos_h_.id, "u_axis"), 1.0f, 0.0f);
-                draw_pass(prog_lanczos_h_.id, cur_tex, 0, dst_w, capped_src_h);
-
-                glUseProgram(prog_lanczos_v_.id);
-                glUniform2f(glGetUniformLocation(prog_lanczos_v_.id, "u_src_size"), float(dst_w), float(capped_src_h));
-                glUniform2f(glGetUniformLocation(prog_lanczos_v_.id, "u_axis"), 0.0f, 1.0f);
-                draw_pass(prog_lanczos_v_.id, targets_[0].tex, 1, dst_w, dst_h);
-
-                cur_tex = targets_[1].tex;
-                cur_w = dst_w;
-                cur_h = dst_h;
-                next_target = 0;
-            }
-        } else if (mode == UpscalerMode::Fsr1) {
-            if (ensure_program(prog_fsr1_, "Upscaler FSR1 EASU", kFsr1EasuFrag) &&
-                ensure_target(0, dst_w, dst_h, fmt)) {
-                glUseProgram(prog_fsr1_.id);
-                glUniform2f(glGetUniformLocation(prog_fsr1_.id, "u_src_size"), float(cur_w), float(cur_h));
-                draw_pass(prog_fsr1_.id, cur_tex, 0, dst_w, dst_h);
-
-                cur_tex = targets_[0].tex;
-                cur_w = dst_w;
-                cur_h = dst_h;
-                next_target = 1;
-            }
-        } else if (mode == UpscalerMode::Anime4kFast) {
-            const int work_w = need_upscale ? capped_src_w : dst_w;
-            const int work_h = need_upscale ? capped_src_h : dst_h;
-            if (ensure_program(prog_a4k_thin_, "Upscaler Anime4K Thin", kAnime4kThinFrag) &&
-                ensure_target(0, work_w, work_h, fmt)) {
-                glUseProgram(prog_a4k_thin_.id);
-                glUniform2f(glGetUniformLocation(prog_a4k_thin_.id, "u_src_size"), float(cur_w), float(cur_h));
-                glUniform1f(glGetUniformLocation(prog_a4k_thin_.id, "u_strength"), 1.0f);
-                draw_pass(prog_a4k_thin_.id, cur_tex, 0, work_w, work_h);
-                cur_tex = targets_[0].tex;
-                cur_w = work_w;
-                cur_h = work_h;
-                next_target = 1;
-
-                if (need_upscale &&
-                    ensure_program(prog_a4k_upscale_, "Upscaler Anime4K Upscale", kAnime4kUpscaleFrag) &&
-                    ensure_target(1, dst_w, dst_h, fmt)) {
-                    glUseProgram(prog_a4k_upscale_.id);
-                    glUniform2f(glGetUniformLocation(prog_a4k_upscale_.id, "u_src_size"), float(cur_w), float(cur_h));
-                    glUniform1f(glGetUniformLocation(prog_a4k_upscale_.id, "u_strength"), 1.0f);
-                    draw_pass(prog_a4k_upscale_.id, cur_tex, 1, dst_w, dst_h);
-                    cur_tex = targets_[1].tex;
-                    cur_w = dst_w;
-                    cur_h = dst_h;
-                    next_target = 0;
-                }
-            }
-        } else if (mode == UpscalerMode::Anime4kHq) {
-            const int work_w = need_upscale ? capped_src_w : dst_w;
-            const int work_h = need_upscale ? capped_src_h : dst_h;
-            if (ensure_program(prog_a4k_restore_, "Upscaler Anime4K Restore", kAnime4kRestoreFrag) &&
-                ensure_program(prog_a4k_thin_, "Upscaler Anime4K Thin", kAnime4kThinFrag) &&
-                ensure_target(0, work_w, work_h, fmt) &&
-                ensure_target(1, work_w, work_h, fmt)) {
-                glUseProgram(prog_a4k_restore_.id);
-                glUniform2f(glGetUniformLocation(prog_a4k_restore_.id, "u_src_size"), float(cur_w), float(cur_h));
-                glUniform1f(glGetUniformLocation(prog_a4k_restore_.id, "u_strength"), 0.85f);
-                draw_pass(prog_a4k_restore_.id, cur_tex, 0, work_w, work_h);
-
-                glUseProgram(prog_a4k_thin_.id);
-                glUniform2f(glGetUniformLocation(prog_a4k_thin_.id, "u_src_size"), float(work_w), float(work_h));
-                glUniform1f(glGetUniformLocation(prog_a4k_thin_.id, "u_strength"), 1.35f);
-                draw_pass(prog_a4k_thin_.id, targets_[0].tex, 1, work_w, work_h);
-
-                cur_tex = targets_[1].tex;
-                cur_w = work_w;
-                cur_h = work_h;
-                next_target = 0;
-
-                if (need_upscale &&
-                    ensure_program(prog_a4k_upscale_, "Upscaler Anime4K Upscale", kAnime4kUpscaleFrag) &&
-                    ensure_target(0, dst_w, dst_h, fmt)) {
-                    glUseProgram(prog_a4k_upscale_.id);
-                    glUniform2f(glGetUniformLocation(prog_a4k_upscale_.id, "u_src_size"), float(cur_w), float(cur_h));
-                    glUniform1f(glGetUniformLocation(prog_a4k_upscale_.id, "u_strength"), 1.25f);
-                    draw_pass(prog_a4k_upscale_.id, cur_tex, 0, dst_w, dst_h);
-                    cur_tex = targets_[0].tex;
-                    cur_w = dst_w;
-                    cur_h = dst_h;
-                    next_target = 1;
-                }
-            }
-        }
-    }
-
-    if (run_stage2) {
-        const int cas_w = std::clamp(cur_w, 1, kMaxWidth);
-        const int cas_h = std::clamp(cur_h, 1, kMaxHeight);
-        if (ensure_program(prog_cas_, "Upscaler FidelityFX CAS", kCasFrag) &&
-            ensure_target(next_target, cas_w, cas_h, fmt)) {
-            glUseProgram(prog_cas_.id);
-            glUniform2f(glGetUniformLocation(prog_cas_.id, "u_src_size"), float(cur_w), float(cur_h));
-            glUniform1f(glGetUniformLocation(prog_cas_.id, "u_sharpness"), float(sharpening_pct) / 100.0f);
-            draw_pass(prog_cas_.id, cur_tex, next_target, cas_w, cas_h);
-            cur_tex = targets_[next_target].tex;
-            cur_w = cas_w;
-            cur_h = cas_h;
-        }
-    }
-
-    restore_state();
     out_w_ = cur_w;
     out_h_ = cur_h;
     active_last_ = (cur_tex != src_tex);
     return cur_tex;
+}
+
+uint32_t VideoUpscaler::process_compare(uint32_t src_tex, int src_w, int src_h, int dst_w, int dst_h,
+                                        UpscalerMode left_mode, UpscalerMode right_mode,
+                                        int right_sharpening_pct, float split_01, bool hdr_pq) {
+    active_last_ = false;
+    out_w_ = src_w;
+    out_h_ = src_h;
+
+    if (!src_tex || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
+        return src_tex;
+    }
+
+    dst_w = std::clamp(dst_w, 1, kMaxWidth);
+    dst_h = std::clamp(dst_h, 1, kMaxHeight);
+    split_01 = std::clamp(split_01, 0.0f, 1.0f);
+
+    if (!ensure_vao()) {
+        return src_tex;
+    }
+
+    GLint prev_fbo = 0, prev_prog = 0, prev_vao = 0, prev_active_tex = 0;
+    GLint prev_vp[4]{};
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
+    glGetIntegerv(GL_VIEWPORT, prev_vp);
+
+    const GLboolean was_scissor = glIsEnabled(GL_SCISSOR_TEST);
+    const GLboolean was_depth = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean was_blend = glIsEnabled(GL_BLEND);
+    const GLboolean was_srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_FRAMEBUFFER_SRGB);
+
+    const uint32_t fmt = hdr_pq ? GL_RGB10_A2 : GL_RGBA8;
+    uint32_t out_tex = src_tex;
+    int final_w = src_w;
+    int final_h = src_h;
+
+    // 1. Render Left (0 sharpening) and isolate into compare_left_target_ if non-raw.
+    int left_w = src_w, left_h = src_h;
+    uint32_t left_tex = (left_mode == UpscalerMode::Off)
+                            ? src_tex
+                            : run_pipeline(src_tex, src_w, src_h, dst_w, dst_h, left_mode, 0, hdr_pq, left_w, left_h);
+    if (left_tex != src_tex) {
+        if (ensure_program(prog_copy_, "Upscaler Compare Copy", kCopyFrag) &&
+            ensure_target(compare_left_target_, left_w, left_h, fmt)) {
+            draw_pass(prog_copy_.id, left_tex, compare_left_target_, left_w, left_h);
+            left_tex = compare_left_target_.tex;
+        } else {
+            left_tex = src_tex;
+        }
+    }
+
+    // 2. Render Right (with right_sharpening_pct).
+    int right_w = src_w, right_h = src_h;
+    uint32_t right_tex = run_pipeline(src_tex, src_w, src_h, dst_w, dst_h,
+                                      right_mode, right_sharpening_pct, hdr_pq, right_w, right_h);
+
+    // 3. Composite Left | Right into compare_out_target_.
+    if (ensure_program(prog_split_compare_, "Upscaler Split Compare", kSplitCompareFrag) &&
+        ensure_target(compare_out_target_, dst_w, dst_h, fmt)) {
+        glBindFramebuffer(GL_FRAMEBUFFER, compare_out_target_.fbo);
+        glViewport(0, 0, dst_w, dst_h);
+        glUseProgram(prog_split_compare_.id);
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, left_tex);
+        glUniform1i(glGetUniformLocation(prog_split_compare_.id, "u_left_tex"), 0);
+
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, right_tex);
+        glUniform1i(glGetUniformLocation(prog_split_compare_.id, "u_right_tex"), 1);
+
+        glUniform1f(glGetUniformLocation(prog_split_compare_.id, "u_split"), split_01);
+        glUniform1f(glGetUniformLocation(prog_split_compare_.id, "u_texel_x"), 1.0f / float(dst_w));
+
+        glBindVertexArray(vao_);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        out_tex = compare_out_target_.tex;
+        final_w = dst_w;
+        final_h = dst_h;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, GLuint(prev_fbo));
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    glUseProgram(GLuint(prev_prog));
+    glBindVertexArray(GLuint(prev_vao));
+    glActiveTexture(GLenum(prev_active_tex));
+    if (was_scissor) glEnable(GL_SCISSOR_TEST);
+    if (was_depth) glEnable(GL_DEPTH_TEST);
+    if (was_blend) glEnable(GL_BLEND);
+    if (was_srgb) glEnable(GL_FRAMEBUFFER_SRGB);
+
+    out_w_ = final_w;
+    out_h_ = final_h;
+    active_last_ = (out_tex != src_tex);
+    return out_tex;
 }

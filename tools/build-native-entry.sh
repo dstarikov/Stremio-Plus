@@ -150,7 +150,7 @@ for asset in icon0.png pic0.dds pic1.dds snd0.at9; do
     [[ ! -f $APP_FILES/sce_sys/$asset ]] || cp "$APP_FILES/sce_sys/$asset" "$APP/sce_sys/"
 done
 bash "$BP/tools/validate-assets.sh" "$APP/sce_sys"
-for directory in assets fonts hui licenses; do
+for directory in assets fonts hui licenses shaders; do
     [[ ! -d $APP_FILES/$directory ]] || cp -a "$APP_FILES/$directory" "$APP/"
 done
 cp "$APP_FILES/ca-bundle.crt" "$ROOT/LICENSE" "$ROOT/THIRD_PARTY.md" "$APP/"

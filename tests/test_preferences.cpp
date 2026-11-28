@@ -379,8 +379,8 @@ struct AppProtocolTest {
         expect(app.settings_.display_refresh == 2 && app.settings_.audio_passthrough &&
                app.settings_.video_upscaler == "fsr1" && app.settings_.video_sharpening == 40,
                "video upscaler and sharpening route to their own values independently");
-        app.set_video_upscaler("anime4k_hq");
-        expect(app.settings_.video_upscaler == "anime4k_hq" && app.settings_.video_sharpening == 40,
+        app.set_video_upscaler("a4k_aa_hq");
+        expect(app.settings_.video_upscaler == "a4k_aa_hq" && app.settings_.video_sharpening == 40,
                "set_video_upscaler updates preset without altering sharpening");
         app.set_video_setting("video_sharpening", -20);
         expect(app.settings_.video_sharpening == 0, "video sharpening clamps below zero");
@@ -390,12 +390,17 @@ struct AppProtocolTest {
         app.offline_ = false; app.save_settings(); app.flush_settings(true);
         App restored; prepare(restored, profile); restored.load_settings(); restored.settings_refresh();
         expect(restored.settings_.display_refresh == 2 && restored.settings_.audio_passthrough &&
-               restored.settings_.video_upscaler == "anime4k_hq" && restored.settings_.video_sharpening == 60,
+               restored.settings_.video_upscaler == "a4k_aa_hq" && restored.settings_.video_sharpening == 60,
                "HDMI, audio, upscaler and sharpening options survive a real settings file round trip");
         restored.set_setting_value(row(restored, "display_refresh"), std::numeric_limits<float>::infinity());
         restored.set_video_setting("video_sharpening", std::numeric_limits<float>::quiet_NaN());
         expect(restored.settings_.display_refresh == 2 && restored.settings_.video_sharpening == 60,
                "nonfinite input cannot change HDMI or sharpening preferences");
+        expect(save_json(profile + "/settings.json", json{{"video_upscaler", "anime4k_hq"}}),
+               "legacy anime4k_hq fixture saved");
+        App legacy_a4k; prepare(legacy_a4k, profile); legacy_a4k.load_settings();
+        expect(legacy_a4k.settings_.video_upscaler == "a4k_a_hq",
+               "legacy anime4k_hq maps to a4k_a_hq");
         expect(save_json(profile + "/settings.json", json{{"video_upscaler", "unknown_preset"},
             {"video_sharpening", 250}, {"display_refresh", 1e100}, {"motion_smoothing", -1},
             {"video_sharpness", 9}, {"audio_passthrough", "true"}}), "invalid video setting fixture saved");

@@ -153,7 +153,7 @@ struct Settings {
 	int display_refresh = 0;  // Off, automatic, playback only.
 	bool audio_passthrough = false;
 	bool hdr_output = true;           // HDR10 scan-out while an HDR video plays (PS5)
-	std::string video_upscaler = "off"; // off, lanczos, fsr1, anime4k_fast, anime4k_hq
+	std::string video_upscaler = "off"; // off, lanczos, fsr1, a4k_{a,b,c,aa,bb,ca}_{fast,hq}
 	int video_sharpening = 0;         // 0..100 (step 10 %), independent CAS pass
 	bool diagnostics_server = false;  // HTTP log server on port 9029, for testing from a computer
 	int date_components = 15;  // Weekday, day, month, year; zero hides the date.
@@ -288,6 +288,8 @@ public:
 	// Seconds of conservatively verified local media. -1 means unrestricted.
 	double w_seekable_until = -1;
 	std::string w_buffer_text, w_title, w_subtitle, w_progress = "0%", w_time, w_duration, w_tracks, w_stats;
+	std::string w_video_compare = "none"; // in-session split-screen left preset ("none" = off)
+	int w_video_split_pct = 50;           // 10..90 (step 5), in-session split divider %
 	int m_col = 0;
 	std::vector<UiMenuItem> m_audio, m_subs;
 	int m_audio_sel = 0, m_sub_sel = 0;

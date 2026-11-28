@@ -478,6 +478,8 @@ void App::watch_stop(bool ended) {
 	w_buffering = false;
 	w_seekable_until = -1;
 	w_paused = false;
+	w_video_compare = "none";
+	w_video_split_pct = 50;
 	// Back on the detail page: refresh what changed.
 	if (view == "detail") {
 		detail_update_resume();
