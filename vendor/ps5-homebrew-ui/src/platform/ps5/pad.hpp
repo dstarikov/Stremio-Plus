@@ -24,6 +24,7 @@ class Pad
     ~Pad();
 
     bool open();
+    bool switch_user(int user);
     void close();
     // Fills out with the samples read since the last call; returns the count.
     // Returns one disconnected sample if the pad is not open.
@@ -31,6 +32,10 @@ class Pad
     bool is_open() const
     {
         return handle_ >= 0;
+    }
+    int user() const
+    {
+        return user_;
     }
 
     // Colours the controller's light bar (for example with the active
@@ -46,6 +51,7 @@ class Pad
     void tick(float dt);
 
   private:
+    bool open_handle();
     int handle_ = -1;
     int user_ = -1;
     bool owns_user_service_ = false;

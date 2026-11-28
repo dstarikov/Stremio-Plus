@@ -77,6 +77,53 @@ namespace {
 constexpr int kWidth = 1920, kHeight = 1080;
 
 #ifdef PLATFORM_PS5_NATIVE
+extern "C" {
+int sceUserServiceInitialize(const void* params);
+int sceUserServiceGetForegroundUser(int* user_id);
+int sceUserServiceGetInitialUser(int* user_id);
+int sceUserServiceGetLoginUserIdList(int user_ids[4]);
+int sceUserServiceGetUserName(int user_id, char* user_name, size_t size);
+}
+
+struct Ps5UserProfile {
+    int id = -1;
+    std::string profile_id;
+    std::string name;
+};
+
+Ps5UserProfile query_ps5_foreground_user() {
+    static bool user_service_ready = false;
+    if (!user_service_ready) {
+        const int init_rc = sceUserServiceInitialize(nullptr);
+        user_service_ready = (init_rc == 0 || init_rc == int(0x80960003u));
+    }
+    int uid = -1;
+    if (sceUserServiceGetForegroundUser(&uid) != 0 || uid < 0) {
+        if (sceUserServiceGetInitialUser(&uid) != 0 || uid < 0) {
+            int users[4] = {-1, -1, -1, -1};
+            if (sceUserServiceGetLoginUserIdList(users) == 0) {
+                for (int candidate : users) {
+                    if (candidate >= 0) {
+                        uid = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ps5UserProfile out;
+    out.id = uid;
+    if (uid >= 0) {
+        char id_buf[32];
+        std::snprintf(id_buf, sizeof(id_buf), "ps5_%x", static_cast<unsigned>(uid));
+        out.profile_id = id_buf;
+        char name_buf[64]{};
+        if (sceUserServiceGetUserName(uid, name_buf, sizeof(name_buf)) == 0 && name_buf[0] != '\0')
+            out.name = name_buf;
+    }
+    return out;
+}
+
 void log_video_memory(const char* phase) {
     stremio_video_memory_stats memory{};
     stremio_video_memory_get_stats(&memory);
@@ -97,7 +144,7 @@ void boot_step(const char* stage) {
 }
 
 struct Options {
-    std::string base, data, snapshot, scenario = "home", fixture;
+    std::string base, data, snapshot, scenario = "home", fixture, profile;
     std::string logs;  // the diagnostics log folder, for the diagnostics server
     int width = 1920, height = 1080;
     bool help = false;
@@ -146,6 +193,7 @@ Options options(int argc, char** argv) {
             else if (arg == "--snapshot") o.snapshot = argv[++i];
             else if (arg == "--scenario") o.scenario = argv[++i];
             else if (arg == "--fixture") o.fixture = argv[++i];
+            else if (arg == "--profile") o.profile = argv[++i];
             else if (arg == "--width") o.width = std::clamp(std::atoi(argv[++i]), 640, 3840);
             else if (arg == "--height") o.height = std::clamp(std::atoi(argv[++i]), 360, 2160);
 #endif
@@ -284,6 +332,21 @@ bool storage_error_screen(const Options& o, const Ps5StoragePaths& storage) {
     bool first = true;
     while (true) {
         const auto now = hui::sys::monotonic_us();
+#ifdef PLATFORM_PS5_NATIVE
+        if (now - last_user_poll >= 500000) {
+            last_user_poll = now;
+            const auto fg = query_ps5_foreground_user();
+            if (!fg.profile_id.empty() && fg.profile_id != app.active_user_profile()) {
+                dlog("PS5 user profile switched: %s -> %s (%s)",
+                     app.active_user_profile().c_str(), fg.profile_id.c_str(), fg.name.c_str());
+                app.switch_user_profile(fg.profile_id, fg.name);
+                if (fg.id >= 0 && pad.user() != fg.id && !pad.switch_user(fg.id))
+                    dlog("Controller unavailable after profile switch to 0x%x", unsigned(fg.id));
+            } else if (fg.id >= 0 && pad.user() != fg.id) {
+                pad.switch_user(fg.id);
+            }
+        }
+#endif
         std::array<hui::PadSample, 64> samples;
         const auto count = pad.read(samples);
         const auto input = tracker.update(std::span<const hui::PadSample>(samples.data(), count), std::uint64_t(now));
@@ -536,6 +599,10 @@ int run_interface(App& app, const Options& o) {
 #ifdef PLATFORM_PS5
     hui::ps5::Pad pad;
     if (!pad.open()) dlog("Controller unavailable at startup");
+#ifdef PLATFORM_PS5_NATIVE
+    const auto startup_fg = query_ps5_foreground_user();
+    if (startup_fg.id >= 0 && pad.user() != startup_fg.id) pad.switch_user(startup_fg.id);
+#endif
     MediaRemote remote;
     ControllerAmbientLight ambient;
 #else
@@ -666,12 +733,30 @@ int run_interface(App& app, const Options& o) {
 #ifdef PLATFORM_PS5
     bool first_video_heap_snapshot = true;
 #endif
+#ifdef PLATFORM_PS5_NATIVE
+    std::int64_t last_user_poll = previous;
+#endif
     int last_video_w = 0, last_video_h = 0;
     unsigned hdr_status_seen = hdr_out::status_version();
     std::int64_t status_published = 0;
     bool last_video_accepted = false;
     while (!quit && !app.wants_exit()) {
         const auto now = hui::sys::monotonic_us();
+#ifdef PLATFORM_PS5_NATIVE
+        if (now - last_user_poll >= 500000) {
+            last_user_poll = now;
+            const auto fg = query_ps5_foreground_user();
+            if (!fg.profile_id.empty() && fg.profile_id != app.active_user_profile()) {
+                dlog("PS5 user profile switched: %s -> %s (%s)",
+                     app.active_user_profile().c_str(), fg.profile_id.c_str(), fg.name.c_str());
+                app.switch_user_profile(fg.profile_id, fg.name);
+                if (fg.id >= 0 && pad.user() != fg.id && !pad.switch_user(fg.id))
+                    dlog("Controller unavailable after profile switch to 0x%x", unsigned(fg.id));
+            } else if (fg.id >= 0 && pad.user() != fg.id) {
+                pad.switch_user(fg.id);
+            }
+        }
+#endif
         // Keep the real interval before animation dt is clamped. The latter
         // deliberately hides long frames and cannot diagnose playback hitches.
         loop_times.add(double(now - previous) / 1000.0);
@@ -918,7 +1003,7 @@ int main(int argc, char** argv) {
     o.data = native_storage.data;
 #endif
     if (o.help) {
-        std::puts("Stremio Plus for PS5\n  --base APP_DIR --data DATA_DIR\nHost only:\n  --snapshot OUTPUT_DIR --scenario home|detail|streams|discover|library|downloads|addons|settings|dropdown|login|keyboard|player|source_info|all\n  --fixture JSON --width 1920 --height 1080");
+        std::puts("Stremio Plus for PS5\n  --base APP_DIR --data DATA_DIR\nHost only:\n  --profile ID\n  --snapshot OUTPUT_DIR --scenario home|detail|streams|discover|library|downloads|addons|settings|dropdown|login|keyboard|player|source_info|all\n  --fixture JSON --width 1920 --height 1080");
         return 0;
     }
 #ifndef PLATFORM_PS5
@@ -999,6 +1084,16 @@ int main(int argc, char** argv) {
         g_tasks.start(4);
         g_art.start(o.data + "/art", 4);
         App app;
+#ifdef PLATFORM_PS5_NATIVE
+        const auto startup_user = query_ps5_foreground_user();
+        if (!startup_user.profile_id.empty()) {
+            app.set_active_user_profile(startup_user.profile_id, startup_user.name);
+            dlog("PS5 user profile at startup: id=%s name=%s",
+                 startup_user.profile_id.c_str(), startup_user.name.c_str());
+        }
+#else
+        if (!o.profile.empty()) app.set_active_user_profile(o.profile);
+#endif
         bool initialized = false;
         try {
             initialized = app.init(o.base, o.data, !o.snapshot.empty());

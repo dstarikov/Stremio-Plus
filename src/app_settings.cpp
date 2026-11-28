@@ -168,10 +168,15 @@ void App::login_done(const std::string& auth_key) {
 	library_refresh_pending_ = false;
 	settings_.auth_key = auth_key;
 	downloads_.set_enabled(!offline_);
-	save_settings();
-	// Persist the device session before exposing the signed-in screen, instead
-	// of relying on the ordinary settings debounce after the browser closes.
-	flush_settings(true);
+	if (using_shared_account()) {
+		shared_auth_key_ = auth_key;
+		save_settings();
+		// Persist the device session before exposing the signed-in screen, instead
+		// of relying on the ordinary settings debounce after the browser closes.
+		flush_settings(true);
+	} else {
+		save_profile_account();
+	}
 	show_toast(ui_language == "it" ? "Accesso effettuato" : "Signed in");
 	const int account_gen = account_generation_;
 	bg<ApiResult>([auth_key]() { return api_get_user(auth_key); },
@@ -180,7 +185,12 @@ void App::login_done(const std::string& auth_key) {
 		              if (!r.ok) return;
 		              settings_.user_email = jstr(r.result, "email");
 		              user = settings_.user_email.empty() ? "" : std::string(1, char(toupper((unsigned char)settings_.user_email[0])));
-		              save_settings();
+		              if (using_shared_account()) {
+			              shared_user_email_ = settings_.user_email;
+			              save_settings();
+		              } else {
+			              save_profile_account();
+		              }
 		              settings_refresh();
 		              show_toast("Signed in as " + settings_.user_email);
 	              });
@@ -230,10 +240,16 @@ void App::sign_out() {
 	library_.clear();
 	library_loaded_ = false;
 	library_initial_settled_ = false;
-	save_settings();
-	// Session removal must not wait for the ordinary settings debounce. The
-	// epoch also prevents an older settings writer from restoring the token.
-	flush_settings(true);
+	if (using_shared_account()) {
+		shared_auth_key_.clear();
+		shared_user_email_.clear();
+		save_settings();
+		// Session removal must not wait for the ordinary settings debounce. The
+		// epoch also prevents an older settings writer from restoring the token.
+		flush_settings(true);
+	} else {
+		save_profile_account();
+	}
 	show_toast(ui_language == "it" ? "Account disconnesso" : "Signed out");
 	load_addons();
 	settings_refresh();

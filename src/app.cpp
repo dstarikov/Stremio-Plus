@@ -163,8 +163,12 @@ void App::load_settings() {
 		const double next_delay = jnum(j, "next_episode_delay_seconds", 15);
 		settings_.next_episode_delay_seconds = std::isfinite(next_delay) ?
 			int(std::clamp(next_delay, 5.0, 120.0)) : 15;
-		settings_.auth_key = jstr(j, "auth_key");
-		settings_.user_email = jstr(j, "user_email");
+		settings_.auth_key.clear();
+		settings_.user_email.clear();
+		shared_auth_key_ = jstr(j, "auth_key");
+		shared_user_email_ = jstr(j, "user_email");
+		settings_.shared_stremio_login = jbool(j, "shared_stremio_login", false);
+		settings_.profiles_migrated = jbool(j, "profiles_migrated", false);
         settings_.reduced_motion = jbool(j, "reduced_motion", false);
         settings_.ui_sounds = jbool(j, "ui_sounds", true);
         settings_.high_contrast = jbool(j, "high_contrast", false);
@@ -234,8 +238,11 @@ void App::load_settings() {
 		}
 	}
 	w_sub_size = settings_.sub_size;
+	const bool was_migrated = settings_.profiles_migrated;
+	load_profile_account();
 	bt::Engine::get().set_speed_profile(static_cast<bt::SpeedProfile>(settings_.torrent_speed_profile));
 	save_settings();
+	if (!was_migrated && settings_.profiles_migrated) flush_settings(true);
 }
 
 void App::save_settings() {
@@ -258,6 +265,10 @@ void App::save_settings() {
 
 void App::flush_settings(bool synchronous) {
     if (offline_ || (!synchronous && (!settings_pending_ || settings_writing_))) return;
+    if (using_shared_account()) {
+        shared_auth_key_ = settings_.auth_key;
+        shared_user_email_ = settings_.user_email;
+    }
     json j = {
         {"schema_version", 7}, {"server_url", settings_.server_url},
         {"download_directory", settings_.download_directory},
@@ -270,7 +281,9 @@ void App::flush_settings(bool synchronous) {
         {"subtitle_font", settings_.sub_font}, {"subtitle_background_opacity", settings_.sub_background_opacity},
         {"autoplay_next", settings_.autoplay_next}, {"extra_addons", settings_.extra_addons},
         {"next_episode_delay_seconds", settings_.next_episode_delay_seconds},
-        {"auth_key", settings_.auth_key}, {"user_email", settings_.user_email},
+        {"auth_key", shared_auth_key_}, {"user_email", shared_user_email_},
+        {"shared_stremio_login", settings_.shared_stremio_login},
+        {"profiles_migrated", settings_.profiles_migrated},
         {"reduced_motion", settings_.reduced_motion}, {"ui_sounds", settings_.ui_sounds},
         {"high_contrast", settings_.high_contrast}, {"show_stats", settings_.show_stats},
         {"sound_volume", settings_.sound_volume}, {"seek_seconds", settings_.seek_seconds},
@@ -303,9 +316,194 @@ void App::flush_settings(bool synchronous) {
     });
 }
 
+void App::set_active_user_profile(const std::string& id, const std::string& name) {
+	active_profile_id_ = id;
+	active_profile_name_ = name;
+}
+
+std::string App::account_file_path() const {
+	if (using_shared_account()) return data_dir_ + "/settings.json";
+	return data_dir_ + "/profiles/" + active_profile_id_ + "/account.json";
+}
+
+std::string App::progress_file_path() const {
+	if (using_shared_account()) return data_dir_ + "/progress.json";
+	return data_dir_ + "/profiles/" + active_profile_id_ + "/progress.json";
+}
+
+void App::save_profile_account() {
+	if (offline_ || using_shared_account()) return;
+	const auto path = account_file_path();
+	make_dirs(path_dir(path));
+	json aj = {{"auth_key", settings_.auth_key}, {"email", settings_.user_email}};
+	if (!save_json(path, aj))
+		dlog("Profile account could not be saved to %s (errno %d)", path.c_str(), errno);
+}
+
+void App::load_profile_account() {
+	settings_.auth_key.clear();
+	settings_.user_email.clear();
+	if (using_shared_account()) {
+		settings_.auth_key = shared_auth_key_;
+		settings_.user_email = shared_user_email_;
+		return;
+	}
+	const auto acc_path = account_file_path();
+	json aj;
+	if (load_json(acc_path, aj)) {
+		settings_.auth_key = jstr(aj, "auth_key");
+		settings_.user_email = jstr(aj, "email", jstr(aj, "user_email"));
+		return;
+	}
+	if (!settings_.profiles_migrated) {
+		std::string legacy_auth = shared_auth_key_;
+		std::string legacy_email = shared_user_email_;
+		if (legacy_auth.empty()) {
+			json rj;
+			if (load_json(data_dir_ + "/settings.json", rj)) {
+				legacy_auth = jstr(rj, "auth_key");
+				legacy_email = jstr(rj, "user_email");
+			}
+		}
+		const std::string legacy_prog = data_dir_ + "/progress.json";
+		const bool has_legacy_prog = file_exists(legacy_prog);
+		if (!legacy_auth.empty() || has_legacy_prog) {
+			if (!legacy_auth.empty()) {
+				settings_.auth_key = legacy_auth;
+				settings_.user_email = legacy_email;
+				save_profile_account();
+			}
+			const std::string prof_prog = progress_file_path();
+			if (has_legacy_prog && !file_exists(prof_prog)) {
+				std::string raw;
+				if (read_file(legacy_prog, raw)) {
+					make_dirs(path_dir(prof_prog));
+					write_file(prof_prog, raw);
+				}
+			}
+			settings_.profiles_migrated = true;
+			dlog("Migrated legacy single-user account/progress to profile %s", active_profile_id_.c_str());
+		}
+	}
+}
+
+void App::reset_session_state() {
+	if (launch_cancel_) *launch_cancel_ = true;
+	autoplay_pending_ = false;
+	if (watching_ || launch_visible) watch_stop(false);
+	else watch_cancel_next_episode();
+	login_close();
+	++account_generation_;
+	++addons_gen_;
+	++home_gen_;
+	++search_gen_;
+	++disc_gen_;
+	++d_gen_;
+	++d_meta_gen_;
+	++preview_metadata_generation_;
+	for (auto* cancel : {&home_cancel_, &search_cancel_, &disc_cancel_, &d_stream_cancel_,
+	                     &d_meta_cancel_, &w_sub_cancel_, &launch_cancel_, &preview_metadata_cancel_, &download_art_cancel_})
+		if (*cancel) (*cancel)->store(true);
+	preview_metadata_.clear();
+	preview_metadata_key_.clear();
+	preview_metadata_loading_ = false;
+	++library_revision_;
+	library_pending_changes_.clear();
+	library_original_changes_.clear();
+	library_write_inflight_ = false;
+	library_refresh_pending_ = false;
+	library_.clear();
+	library_loaded_ = false;
+	library_initial_settled_ = false;
+	progress_.clear();
+	video_progress_.clear();
+	watched_.clear();
+	home_rows.clear();
+	board_.clear();
+	home_map_.clear();
+	addons_.clear();
+	addon_rows.clear();
+}
+
+void App::switch_user_profile(const std::string& id, const std::string& name) {
+	if (id.empty()) return;
+	if (id == active_profile_id_) {
+		if (!name.empty()) active_profile_name_ = name;
+		return;
+	}
+	flush_settings(true);
+	save_progress();
+	reset_session_state();
+	active_profile_id_ = id;
+	active_profile_name_ = name;
+	load_profile_account();
+	if (settings_.profiles_migrated) {
+		save_settings();
+		flush_settings(true);
+	}
+	load_progress();
+	user = settings_.user_email.empty() ? "" : std::string(1, char(toupper((unsigned char)settings_.user_email[0])));
+	downloads_.set_enabled(!offline_ && signed_in());
+	settings_refresh();
+	if (!offline_) {
+		if (signed_in()) {
+			load_addons();
+			load_library();
+		} else {
+			addons_.clear();
+			addon_rows.clear();
+			login_start();
+		}
+	} else {
+		build_home();
+	}
+	const std::string display = !active_profile_name_.empty() ? active_profile_name_ : active_profile_id_;
+	const bool italian = settings_.ui_language != "en";
+	show_toast(italian ? ("Profilo attivo: " + display) : ("Switched profile: " + display));
+	dirty_all();
+}
+
+void App::apply_shared_stremio_login(bool shared) {
+	if (settings_.shared_stremio_login == shared) return;
+	flush_settings(true);
+	save_progress();
+	const std::string outgoing_key = settings_.auth_key;
+	const std::string outgoing_email = settings_.user_email;
+	reset_session_state();
+	settings_.shared_stremio_login = shared;
+	if (shared && shared_auth_key_.empty() && !outgoing_key.empty()) {
+		shared_auth_key_ = outgoing_key;
+		shared_user_email_ = outgoing_email;
+	}
+	load_profile_account();
+	save_settings();
+	flush_settings(true);
+	load_progress();
+	user = settings_.user_email.empty() ? "" : std::string(1, char(toupper((unsigned char)settings_.user_email[0])));
+	downloads_.set_enabled(!offline_ && signed_in());
+	settings_refresh();
+	if (!offline_) {
+		if (signed_in()) {
+			load_addons();
+			load_library();
+		} else {
+			addons_.clear();
+			addon_rows.clear();
+			login_start();
+		}
+	} else {
+		build_home();
+	}
+	const bool italian = settings_.ui_language != "en";
+	show_toast(shared
+	    ? (italian ? "Accesso Stremio condiviso attivato" : "Shared Stremio login enabled")
+	    : (italian ? "Accesso Stremio per profilo attivato" : "Per-profile Stremio login enabled"));
+	dirty_all();
+}
+
 void App::load_progress() {
 	json j;
-	if (!load_json(data_dir_ + "/progress.json", j)) return;
+	if (!load_json(progress_file_path(), j)) return;
 	const auto load = [&](const json& items, std::map<std::string, Progress>& destination) {
 		if (!items.is_object()) return;
 		for (auto it = items.begin(); it != items.end(); ++it) {
@@ -362,8 +560,10 @@ void App::save_progress() {
 	j["items"] = save(progress_);
 	j["videos"] = save(video_progress_);
 	j["watched"] = json(std::vector<std::string>(watched_.begin(), watched_.end()));
-	if (!save_json(data_dir_ + "/progress.json", j))
-		dlog("Playback progress could not be saved to %s (errno %d)", data_dir_.c_str(), errno);
+	const auto prog_path = progress_file_path();
+	if (!using_shared_account()) make_dirs(path_dir(prog_path));
+	if (!save_json(prog_path, j))
+		dlog("Playback progress could not be saved to %s (errno %d)", prog_path.c_str(), errno);
 }
 
 std::string App::server() const {
