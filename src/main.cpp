@@ -558,6 +558,7 @@ int run_interface(App& app, const Options& o) {
     hui::gfx::Renderer renderer;
     VideoGl video;
     VideoUpscaler upscaler;
+    upscaler.set_shader_dir(o.base + "/shaders/anime4k");
     boot_step("initializing UI and video renderers");
     if (!renderer.init() || !video.init()) { dlog("Renderer initialization failed"); return 1; }
     hdr_out::init(surface.width, surface.height);
@@ -641,11 +642,21 @@ int run_interface(App& app, const Options& o) {
                 const int dst_w = std::max(1, int(std::lround(video_rect.w * vp.scale)));
                 const int dst_h = std::max(1, int(std::lround(video_rect.h * vp.scale)));
                 const auto mode = VideoUpscaler::parse_mode(app.settings().video_upscaler);
-                final_video_tex = texture
-                    ? upscaler.process(texture, video.width(), video.height(), dst_w, dst_h,
-                                       mode, app.settings().video_sharpening, hdr_pass && video.hdr_pq_texture_active())
-                    : 0;
-                upscaled_hdr_tex = hdr_pass && video.hdr_pq_texture_active() && final_video_tex != 0 && upscaler.active_last_frame();
+                const bool hdr_active = hdr_pass && video.hdr_pq_texture_active();
+                if (texture) {
+                    if (app.w_video_compare != "none") {
+                        const auto left_mode = VideoUpscaler::parse_mode(app.w_video_compare);
+                        final_video_tex = upscaler.process_compare(
+                            texture, video.width(), video.height(), dst_w, dst_h,
+                            left_mode, mode, app.settings().video_sharpening,
+                            float(app.w_video_split_pct) / 100.0f, hdr_active);
+                    } else {
+                        final_video_tex = upscaler.process(
+                            texture, video.width(), video.height(), dst_w, dst_h,
+                            mode, app.settings().video_sharpening, hdr_active);
+                    }
+                }
+                upscaled_hdr_tex = hdr_active && final_video_tex != 0 && upscaler.active_last_frame();
                 // Conversion renders source row 0 into FBO row 0. Keep this
                 // UV direction so source row 0 is the top of the TV picture.
                 if (!hdr_pass && final_video_tex) base_list.image(final_video_tex, video_rect, hui::gfx::kFullUv, hui::gfx::Color::rgb(0xffffff));
@@ -831,7 +842,7 @@ int run_interface(App& app, const Options& o) {
             status["hdr"] = hdr_out::status(); status["hdr_scanout"] = hdr_out::scanout_hdr();
             diag_server::set_status(status.dump());
         }
-        const bool upscaler_active = app.settings().video_upscaler != "off" || app.settings().video_sharpening > 0;
+        const bool upscaler_active = app.settings().video_upscaler != "off" || app.settings().video_sharpening > 0 || app.w_video_compare != "none";
         if (new_video_frame ||
             (hdr_source && (video.hdr_planes_active() != hdr_requested ||
                             (hdr_requested && video.hdr_pq_texture_active() != upscaler_active)))) {

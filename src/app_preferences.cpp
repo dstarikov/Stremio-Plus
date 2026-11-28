@@ -250,11 +250,25 @@ void App::settings_refresh() {
     row(VideoUpscaler, "video_upscaler", t("Upscaling video GPU", "GPU video upscaler"),
         t("Scala i video a risoluzione inferiore su GPU. Indipendente dalla nitidezza.",
           "Upscales lower-resolution video on the GPU. Independent from sharpening."));
-    choice(VideoUpscaler, {t("Disattivato (Bilineare)", "Off (Bilinear)"), "Lanczos-2", "AMD FSR 1.0 (EASU)", "Anime4K Fast", "Anime4K HQ"},
-        settings_.video_upscaler == "lanczos" ? 1 :
-        settings_.video_upscaler == "fsr1" ? 2 :
-        settings_.video_upscaler == "anime4k_fast" ? 3 :
-        settings_.video_upscaler == "anime4k_hq" ? 4 : 0);
+    static constexpr const char* kUpscalerIds[] = {
+        "off", "lanczos", "fsr1",
+        "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+        "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+        "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+        "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
+    };
+    int upscaler_idx = 0;
+    for (int i = 0; i < int(std::size(kUpscalerIds)); ++i) {
+        if (settings_.video_upscaler == kUpscalerIds[i]) { upscaler_idx = i; break; }
+    }
+    choice(VideoUpscaler, {
+        t("Disattivato (Bilineare)", "Off (Bilinear)"),
+        "Lanczos-2", "AMD FSR 1.0 (EASU)",
+        "Anime4K A (Fast)", "Anime4K B (Fast)", "Anime4K C (Fast)",
+        "Anime4K A+A (Fast)", "Anime4K B+B (Fast)", "Anime4K C+A (Fast)",
+        "Anime4K A (HQ)", "Anime4K B (HQ)", "Anime4K C (HQ)",
+        "Anime4K A+A (HQ)", "Anime4K B+B (HQ)", "Anime4K C+A (HQ)"
+    }, upscaler_idx);
     row(VideoSharpening, "video_sharpening", t("Nitidezza video (CAS)", "Video sharpening (CAS)"),
         t("Passaggio finale AMD FidelityFX CAS applicato sopra qualsiasi upscaler (o da solo).",
           "Final AMD FidelityFX CAS pass applied on top of any upscaler (or standalone)."));
@@ -309,8 +323,14 @@ void App::set_setting_value(int row, float value) {
     case DisplayRefresh: settings_.display_refresh = std::clamp(n, 0, 2); break;
     case HdrOutput: settings_.hdr_output = n != 0; break;
     case VideoUpscaler: {
-        const char* values[] = {"off", "lanczos", "fsr1", "anime4k_fast", "anime4k_hq"};
-        settings_.video_upscaler = values[std::clamp(n, 0, 4)];
+        static constexpr const char* values[] = {
+            "off", "lanczos", "fsr1",
+            "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+            "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+            "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+            "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
+        };
+        settings_.video_upscaler = values[std::clamp(n, 0, int(std::size(values)) - 1)];
         break;
     }
     case VideoSharpening: settings_.video_sharpening = std::clamp(n, 0, 100); break;
@@ -343,6 +363,24 @@ void App::set_subtitle_setting(const std::string& id, float value) {
 
 void App::set_video_setting(const std::string& id, float value) {
     if (!std::isfinite(value)) return;
+    if (id == "video_compare") {
+        static constexpr const char* kCompareValues[] = {
+            "none", "off", "lanczos", "fsr1",
+            "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+            "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+            "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+            "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
+        };
+        const int idx = std::clamp(int(std::lround(value)), 0, int(std::size(kCompareValues)) - 1);
+        w_video_compare = kCompareValues[idx];
+        dirty_all();
+        return;
+    }
+    if (id == "video_split_pct") {
+        w_video_split_pct = std::clamp(int(std::lround(value)), 10, 90);
+        dirty_all();
+        return;
+    }
     int row = -1;
     if (id == "video_upscaler") row = VideoUpscaler;
     else if (id == "video_sharpening") row = VideoSharpening;
@@ -353,12 +391,21 @@ void App::set_video_setting(const std::string& id, float value) {
 }
 
 void App::set_video_upscaler(const std::string& preset) {
-    static const char* kAllowed[] = {"off", "lanczos", "fsr1", "anime4k_fast", "anime4k_hq"};
+    static constexpr const char* kAllowed[] = {
+        "off", "lanczos", "fsr1",
+        "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+        "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+        "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+        "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
+    };
+    std::string normalized = preset;
+    if (normalized == "anime4k_fast") normalized = "a4k_a_fast";
+    else if (normalized == "anime4k_hq") normalized = "a4k_a_hq";
     bool valid = false;
     for (const char* name : kAllowed) {
-        if (preset == name) { valid = true; break; }
+        if (normalized == name) { valid = true; break; }
     }
-    settings_.video_upscaler = valid ? preset : "off";
+    settings_.video_upscaler = valid ? normalized : "off";
     save_settings();
     settings_refresh();
     dirty_all();

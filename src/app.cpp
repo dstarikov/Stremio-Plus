@@ -205,7 +205,17 @@ void App::load_settings() {
         settings_.date_components = std::isfinite(date_parts) ? int(std::clamp(date_parts, 0.0, double(kAllDateComponents))) : kAllDateComponents;
         settings_.controller_ambient_light = jbool(j, "controller_ambient_light", true);
         settings_.hdr_output = jbool(j, "hdr_output", true);
-        settings_.video_upscaler = known("video_upscaler", "off", {"off", "lanczos", "fsr1", "anime4k_fast", "anime4k_hq"});
+        std::string raw_upscaler = jstr(j, "video_upscaler");
+        if (raw_upscaler == "anime4k_fast") raw_upscaler = "a4k_a_fast";
+        else if (raw_upscaler == "anime4k_hq") raw_upscaler = "a4k_a_hq";
+        settings_.video_upscaler = "off";
+        for (const char* allowed : {"off", "lanczos", "fsr1",
+                                    "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+                                    "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+                                    "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+                                    "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"}) {
+            if (raw_upscaler == allowed) { settings_.video_upscaler = raw_upscaler; break; }
+        }
         const double video_sharp = jnum(j, "video_sharpening", 0);
         settings_.video_sharpening = std::isfinite(video_sharp) ? std::clamp(int(std::lround(video_sharp)), 0, 100) : 0;
         settings_.diagnostics_server = jbool(j, "diagnostics_server", false);

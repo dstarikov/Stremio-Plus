@@ -2106,11 +2106,32 @@ struct HomeUi::Impl {
                                               ? ui::HighlightKind::ring : ui::HighlightKind::none;
             if (video_settings.row_count() == 0) rebuild_video_settings();
             video_settings.set_bounds(audio.bounds());
-            video_settings.set_choice(0, prefs.video_upscaler == "lanczos" ? 1 :
-                                         prefs.video_upscaler == "fsr1" ? 2 :
-                                         prefs.video_upscaler == "anime4k_fast" ? 3 :
-                                         prefs.video_upscaler == "anime4k_hq" ? 4 : 0);
+            static constexpr const char* kUpscalerIds[] = {
+                "off", "lanczos", "fsr1",
+                "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+                "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+                "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+                "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
+            };
+            int up_idx = 0;
+            for (int i = 0; i < int(std::size(kUpscalerIds)); ++i) {
+                if (prefs.video_upscaler == kUpscalerIds[i]) { up_idx = i; break; }
+            }
+            video_settings.set_choice(0, up_idx);
             video_settings.set_slider(1, static_cast<float>(prefs.video_sharpening));
+            static constexpr const char* kCompareIds[] = {
+                "none", "off", "lanczos", "fsr1",
+                "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+                "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+                "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+                "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
+            };
+            int cmp_idx = 0;
+            for (int i = 0; i < int(std::size(kCompareIds)); ++i) {
+                if (app.w_video_compare == kCompareIds[i]) { cmp_idx = i; break; }
+            }
+            video_settings.set_choice(2, cmp_idx);
+            video_settings.set_slider(3, static_cast<float>(app.w_video_split_pct));
             video_settings.set_active(app.m_col == 3 && delay_focus <= 0);
             video_settings.style.highlight.kind = app.m_col == 3 && delay_focus <= 0
                                                 ? ui::HighlightKind::ring : ui::HighlightKind::none;
@@ -2119,9 +2140,23 @@ struct HomeUi::Impl {
 
     void rebuild_video_settings() {
         video_settings.clear();
-        video_settings.add_choice(0, "Upscaler",
-            {tr("Disattivato", "Off"), "Lanczos-2", "FSR 1.0", "Anime4K Fast", "Anime4K HQ"}, 0);
+        video_settings.add_choice(0, "Upscaler", {
+            tr("Disattivato", "Off"), "Lanczos-2", "FSR 1.0",
+            "Anime4K A (Fast)", "Anime4K B (Fast)", "Anime4K C (Fast)",
+            "Anime4K A+A (Fast)", "Anime4K B+B (Fast)", "Anime4K C+A (Fast)",
+            "Anime4K A (HQ)", "Anime4K B (HQ)", "Anime4K C (HQ)",
+            "Anime4K A+A (HQ)", "Anime4K B+B (HQ)", "Anime4K C+A (HQ)"
+        }, 0);
         video_settings.add_slider(1, tr("Nitidezza (CAS)", "Sharpening (CAS)"), 0, 0, 100, 10).unit = " %";
+        video_settings.add_choice(2, tr("Confronto diviso", "Split compare"), {
+            tr("Disattivato", "Off"), tr("Originale", "Original"),
+            "Lanczos-2", "AMD FSR 1.0",
+            "Anime4K A (Fast)", "Anime4K B (Fast)", "Anime4K C (Fast)",
+            "Anime4K A+A (Fast)", "Anime4K B+B (Fast)", "Anime4K C+A (Fast)",
+            "Anime4K A (HQ)", "Anime4K B (HQ)", "Anime4K C (HQ)",
+            "Anime4K A+A (HQ)", "Anime4K B+B (HQ)", "Anime4K C+A (HQ)"
+        }, 0);
+        video_settings.add_slider(3, tr("Posizione divisione", "Split position"), 50, 10, 90, 5).unit = " %";
         video_settings.enter();
     }
 
@@ -2501,6 +2536,8 @@ struct HomeUi::Impl {
                         const int id = video_settings.changed_id();
                         if (id == 0) app.set_video_setting("video_upscaler", static_cast<float>(video_settings.choice_index(0)));
                         else if (id == 1) app.set_video_setting("video_sharpening", video_settings.slider_value(1));
+                        else if (id == 2) app.set_video_setting("video_compare", static_cast<float>(video_settings.choice_index(2)));
+                        else if (id == 3) app.set_video_setting("video_split_pct", video_settings.slider_value(3));
                     }
                     if (input_frame.nav != Direction::none || input_frame.is_pressed(Action::confirm)) return;
                 } else if (input_frame.nav == Direction::left || input_frame.nav == Direction::right) {
@@ -3394,6 +3431,44 @@ struct HomeUi::Impl {
             c.list.rounded_rect({96, 68, 1190, 122}, 16, Color::rgb(0x000000, .78f));
             ui::paragraph(c.list, c.fonts.mono, plain_text(app.w_stats), 120, 112,
                           22, 1142, 30, Color::rgb(0xf6f3fc), 3);
+        }
+        if (app.w_video_compare != "none" && !app.launch_visible) {
+            auto preset_label = [&](const std::string& id) -> std::string {
+                if (id == "off") return tr("Originale", "Original");
+                if (id == "lanczos") return "Lanczos-2";
+                if (id == "fsr1") return "AMD FSR 1.0";
+                if (id == "a4k_a_fast") return "Anime4K A (Fast)";
+                if (id == "a4k_b_fast") return "Anime4K B (Fast)";
+                if (id == "a4k_c_fast") return "Anime4K C (Fast)";
+                if (id == "a4k_aa_fast") return "Anime4K A+A (Fast)";
+                if (id == "a4k_bb_fast") return "Anime4K B+B (Fast)";
+                if (id == "a4k_ca_fast") return "Anime4K C+A (Fast)";
+                if (id == "a4k_a_hq") return "Anime4K A (HQ)";
+                if (id == "a4k_b_hq") return "Anime4K B (HQ)";
+                if (id == "a4k_c_hq") return "Anime4K C (HQ)";
+                if (id == "a4k_aa_hq") return "Anime4K A+A (HQ)";
+                if (id == "a4k_bb_hq") return "Anime4K B+B (HQ)";
+                if (id == "a4k_ca_hq") return "Anime4K C+A (HQ)";
+                return id;
+            };
+            const std::string left_lbl = preset_label(app.w_video_compare);
+            std::string right_lbl = preset_label(app.settings().video_upscaler);
+            if (app.settings().video_sharpening > 0) {
+                right_lbl += " + CAS " + std::to_string(app.settings().video_sharpening) + "%";
+            }
+            const float split_x = kWidth * (float(app.w_video_split_pct) / 100.0f);
+            const float pill_y = (app.ui_show_stats && !app.w_stats.empty() && !app.menu_visible) ? 204.0f : 44.0f;
+            const float pill_h = 40.0f;
+            const float left_w = std::clamp(float(left_lbl.size()) * 11.5f + 32.0f, 120.0f, 340.0f);
+            const float right_w = std::clamp(float(right_lbl.size()) * 11.5f + 32.0f, 120.0f, 400.0f);
+            const float left_x = std::max(32.0f, split_x - left_w - 16.0f);
+            const float right_x = std::min(kWidth - right_w - 32.0f, split_x + 16.0f);
+
+            c.list.rounded_rect({left_x, pill_y, left_w, pill_h}, 12, Color::rgb(0x000000, .72f));
+            text(c, c.fonts.semibold, left_lbl, left_x + 16, pill_y + 27, 20, theme.text, left_w - 32);
+
+            c.list.rounded_rect({right_x, pill_y, right_w, pill_h}, 12, Color::rgb(0x000000, .72f));
+            text(c, c.fonts.semibold, right_lbl, right_x + 16, pill_y + 27, 20, theme.accent, right_w - 32);
         }
     }
     void paint_next_episode(Canvas& c, const App& app) const {
