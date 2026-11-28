@@ -780,8 +780,8 @@ void App::watch_menu_button(Btn b) {
 		if (m_col == 0) m_col = 1;
 		else if (m_col == 1) m_col = 2;
 		break;
-	case Btn::L1: m_col = (m_col + 2) % 3; break;
-	case Btn::R1: m_col = (m_col + 1) % 3; break;
+	case Btn::L1: m_col = (m_col + 3) % 4; break;
+	case Btn::R1: m_col = (m_col + 1) % 4; break;
 	case Btn::Up:
 		if (m_col == 0 && m_audio_sel > 0) m_audio_sel--;
 		if (m_col == 1 && m_sub_sel > 0) m_sub_sel--;

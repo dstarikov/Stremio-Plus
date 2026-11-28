@@ -153,6 +153,8 @@ struct Settings {
 	int display_refresh = 0;  // Off, automatic, playback only.
 	bool audio_passthrough = false;
 	bool hdr_output = true;           // HDR10 scan-out while an HDR video plays (PS5)
+	std::string video_upscaler = "off"; // off, lanczos, fsr1, anime4k_fast, anime4k_hq
+	int video_sharpening = 0;         // 0..100 (step 10 %), independent CAS pass
 	bool diagnostics_server = false;  // HTTP log server on port 9029, for testing from a computer
 	int date_components = 15;  // Weekday, day, month, year; zero hides the date.
 	std::string date_format = "short";
@@ -184,6 +186,8 @@ public:
 	void update();          // every frame, before the RmlUi update
 	void set_setting_value(int row, float number);
 	void set_subtitle_setting(const std::string& id, float value);
+	void set_video_setting(const std::string& id, float value);
+	void set_video_upscaler(const std::string& preset);
 	const Settings& settings() const { return settings_; }
 	bool take_video_frame(Player::VideoFrame& frame) { return watching_ && player_.take_frame(frame); }
 	std::string audio_output_status() const { return player_.audio_output_status(); }

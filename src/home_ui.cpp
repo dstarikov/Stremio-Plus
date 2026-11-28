@@ -619,6 +619,7 @@ struct HomeUi::Impl {
     ui::TabBar track_tabs;
     ui::Slider subtitle_delay;
     ui::Form sub_settings;
+    ui::Form video_settings;
     ui::MediaControls media;
     ui::ProgressBar work, launch_work, directory_move;
     ui::Spinner spinner, launch_spinner, playback_spinner, directory_spinner;
@@ -949,6 +950,7 @@ struct HomeUi::Impl {
         sub_settings.style.control_width = 240;
         sub_settings.style.number_width = 110;
         sub_settings.style.padding = 16;
+        video_settings.style = sub_settings.style;
 
         media.style.layout = ui::MediaLayout::compact;
         media.style.show_art = false;
@@ -1288,6 +1290,8 @@ struct HomeUi::Impl {
         component_theme(subtitle_delay, reduced);
         component_theme(sub_settings, reduced);
         sub_settings.style.highlight.color = theme.accent;
+        component_theme(video_settings, reduced);
+        video_settings.style.highlight.color = theme.accent;
         component_theme(media, reduced);
         component_theme(work, reduced);
         component_theme(launch_work, reduced);
@@ -1794,7 +1798,8 @@ struct HomeUi::Impl {
             settings_schema = std::move(schema);
             settings.clear();
             const auto section = [](const std::string& id) {
-                if (id == "display_resolution" || id == "display_refresh" || id == "hdr_output") return 1;
+                if (id == "display_resolution" || id == "display_refresh" || id == "hdr_output" ||
+                    id == "video_upscaler" || id == "video_sharpening") return 1;
                 if (id == "audio_languages" || id == "audio_passthrough") return 2;
                 if (id.rfind("subtitle_", 0) == 0 || id == "auto_subtitles") return 3;
                 if (id == "autoplay_next" || id == "next_episode_delay_seconds" || id == "seek_seconds" || id == "shoulder_seek_seconds" || id == "stream_cache_mode" || id == "show_stats") return 4;
@@ -1820,7 +1825,8 @@ struct HomeUi::Impl {
                     auto& row = settings.add_slider(index, translated(source.label),
                         static_cast<float>(source.number), static_cast<float>(source.minimum),
                         static_cast<float>(source.maximum), static_cast<float>(source.step));
-                    if (source.id.find("volume") != std::string::npos || source.id == "subtitle_background_opacity") row.unit = " %";
+                    if (source.id.find("volume") != std::string::npos || source.id == "subtitle_background_opacity" ||
+                        source.id == "video_sharpening") row.unit = " %";
                     else if (source.id == "subtitle_offset_ms") row.unit = " ms";
                     else if (source.id == "subtitle_vertical_offset") row.unit = " px";
                     else if (source.id == "seek_seconds" || source.id == "shoulder_seek_seconds") row.unit = " s";
@@ -2098,7 +2104,25 @@ struct HomeUi::Impl {
             sub_settings.set_active(app.m_col == 2 && delay_focus <= 0);
             sub_settings.style.highlight.kind = app.m_col == 2 && delay_focus <= 0
                                               ? ui::HighlightKind::ring : ui::HighlightKind::none;
+            if (video_settings.row_count() == 0) rebuild_video_settings();
+            video_settings.set_bounds(audio.bounds());
+            video_settings.set_choice(0, prefs.video_upscaler == "lanczos" ? 1 :
+                                         prefs.video_upscaler == "fsr1" ? 2 :
+                                         prefs.video_upscaler == "anime4k_fast" ? 3 :
+                                         prefs.video_upscaler == "anime4k_hq" ? 4 : 0);
+            video_settings.set_slider(1, static_cast<float>(prefs.video_sharpening));
+            video_settings.set_active(app.m_col == 3 && delay_focus <= 0);
+            video_settings.style.highlight.kind = app.m_col == 3 && delay_focus <= 0
+                                                ? ui::HighlightKind::ring : ui::HighlightKind::none;
         } else if (tracks.is_open()) tracks.close(pending);
+    }
+
+    void rebuild_video_settings() {
+        video_settings.clear();
+        video_settings.add_choice(0, "Upscaler",
+            {tr("Disattivato", "Off"), "Lanczos-2", "FSR 1.0", "Anime4K Fast", "Anime4K HQ"}, 0);
+        video_settings.add_slider(1, tr("Nitidezza (CAS)", "Sharpening (CAS)"), 0, 0, 100, 10).unit = " %";
+        video_settings.enter();
     }
 
     void rebuild_sub_settings() {
@@ -2136,12 +2160,14 @@ struct HomeUi::Impl {
             const std::array<const char*, 5> en{{"Home", "Discover", "Library", "Downloads", "Settings"}};
             for (std::size_t i = 0; i < entries.size(); ++i) entries[i].label = italian() ? it[i] : en[i];
             nav.set_tabs(std::move(entries));
-            std::vector<ui::TabItem> tabs(3);
+            std::vector<ui::TabItem> tabs(4);
             tabs[0].label = "Audio";
             tabs[1].label = tr("Sottotitoli", "Subtitles");
             tabs[2].label = tr("Stile", "Style");
+            tabs[3].label = "Video";
             track_tabs.set_tabs(std::move(tabs));
             rebuild_sub_settings();
+            rebuild_video_settings();
             last_language = app.ui_language;
         }
         apply_theme(app.ui_high_contrast, app.ui_reduced_motion);
@@ -2321,7 +2347,7 @@ struct HomeUi::Impl {
         directories.update(dt); directory_path.update(dt); directory_spinner.update(dt); directory_move.update(dt);
         season.update(dt); detail_library.update(dt); sources.update(dt); episodes.update(dt); streams.update(dt);
         choices.update(dt); audio.update(dt); subtitles.update(dt);
-        track_tabs.update(dt); subtitle_delay.update(dt); sub_settings.update(dt); media.update(dt);
+        track_tabs.update(dt); subtitle_delay.update(dt); sub_settings.update(dt); video_settings.update(dt); media.update(dt);
         work.update(dt); launch_work.update(dt); spinner.update(dt); launch_spinner.update(dt);
         playback_spinner.update(dt); empty.update(dt);
         dropdown.update(dt); login_retry.update(dt);
@@ -2466,6 +2492,15 @@ struct HomeUi::Impl {
                         else if (id == 4) app.set_subtitle_setting("subtitle_color", static_cast<float>(sub_settings.choice_index(4)));
                         else if (id == 5) app.set_subtitle_setting("subtitle_effect", static_cast<float>(sub_settings.choice_index(5)));
                         else if (id == 6) app.set_subtitle_setting("subtitle_font", static_cast<float>(sub_settings.choice_index(6)));
+                    }
+                    if (input_frame.nav != Direction::none || input_frame.is_pressed(Action::confirm)) return;
+                } else if (app.m_col == 3) {
+                    delay_focus = 0;
+                    const Event event = video_settings.handle(input_frame, feedback);
+                    if (event == Event::changed) {
+                        const int id = video_settings.changed_id();
+                        if (id == 0) app.set_video_setting("video_upscaler", static_cast<float>(video_settings.choice_index(0)));
+                        else if (id == 1) app.set_video_setting("video_sharpening", video_settings.slider_value(1));
                     }
                     if (input_frame.nav != Direction::none || input_frame.is_pressed(Action::confirm)) return;
                 } else if (input_frame.nav == Direction::left || input_frame.nav == Direction::right) {
@@ -3175,8 +3210,10 @@ struct HomeUi::Impl {
             } else audio.draw(c);
         } else if (model->m_col == 1) {
             subtitles.draw(c);
-        } else {
+        } else if (model->m_col == 2) {
             sub_settings.draw(c);
+        } else {
+            video_settings.draw(c);
         }
         c.list.line(area.x, area.y + area.h - 134, area.x + area.w, area.y + area.h - 134, 1, theme.outline);
         subtitle_delay.draw(c);
@@ -3417,7 +3454,7 @@ struct HomeUi::Impl {
             hint_row(c, theme, {{circle, tr("Annulla", "Cancel")}});
         } else if (app.watching()) {
             if (app.menu_visible) {
-                if (app.m_col == 2)
+                if (app.m_col == 2 || app.m_col == 3)
                     hint_row(c, theme, {{ui::Button::l1, tr("Schede", "Tabs"), ui::Button::r1},
                                         {dpad, tr("Regola", "Adjust")},
                                         {ui::Button::l2, tr("Ritardo", "Delay"), ui::Button::r2},
