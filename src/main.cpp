@@ -15,6 +15,7 @@
 #include "torrent/engine.h"
 #include "util.h"
 #include "video_gl.h"
+#include "video_upscaler.h"
 #include "display_refresh.h"
 #include "media_remote.h"
 #include "hdr_out.h"
@@ -493,11 +494,16 @@ int run_interface(App& app, const Options& o) {
         gl_string(GL_RENDERER).c_str(), surface.width, surface.height);
     hui::gfx::Renderer renderer;
     VideoGl video;
+    VideoUpscaler upscaler;
+    upscaler.set_shader_dir(o.base + "/shaders/anime4k");
     boot_step("initializing UI and video renderers");
     if (!renderer.init() || !video.init()) { dlog("Renderer initialization failed"); return 1; }
     hdr_out::init(surface.width, surface.height);
     // Destruct before the GL context, including early snapshot/test returns.
-    struct HdrLifetime { ~HdrLifetime() { hdr_out::release(); } } hdr_lifetime;
+    struct HdrLifetime {
+        VideoUpscaler& upscaler;
+        ~HdrLifetime() { upscaler.release(); hdr_out::release(); }
+    } hdr_lifetime{upscaler};
     // Also cancel HTTP workers on an exception or an early preview return.
     struct DiagnosticsServerLifetime { ~DiagnosticsServerLifetime() { diag_server::stop(); } } diag_server_lifetime;
     hui::gfx::Font regular, semibold, mono, subtitles, subtitles_serif, subtitles_mono;
@@ -556,16 +562,73 @@ int run_interface(App& app, const Options& o) {
         // underneath a transparent interface, not drawn as an SDR image.
         const bool hdr_pass = target == 0 && hdr_out::scanout_hdr();
         hui::gfx::Rect video_rect{};
+        hui::gfx::Rect video_draw_rect{};
+        hui::gfx::Rect video_draw_uv = hui::gfx::kFullUv;
+        uint32_t final_video_tex = 0;
+        bool upscaled_hdr_tex = false;
         if (!hdr_pass) base_list.rounded_rect({0, 0, kWidth, kHeight}, 0, hui::gfx::Color::rgb(0));
         if (app.watching()) {
             const auto texture = video.texture();
             if (video.has_frame()) {
-                float width = kWidth, height = width / float(video.aspect());
-                if (height > kHeight) { height = kHeight; width = height * float(video.aspect()); }
-                video_rect = {(kWidth-width)/2, (kHeight-height)/2, width, height};
+                const float aspect = std::max(0.1f, float(video.aspect()));
+                const std::string& aspect_mode = app.settings().video_aspect;
+                float width = kWidth, height = width / aspect;
+                if (aspect_mode == "stretch") {
+                    width = kWidth;
+                    height = kHeight;
+                } else if (aspect_mode == "fill") {
+                    if (height < kHeight) { height = kHeight; width = height * aspect; }
+                } else {
+                    if (height > kHeight) { height = kHeight; width = height * aspect; }
+                    if (aspect_mode == "zoom_110") { width *= 1.1f; height *= 1.1f; }
+                    else if (aspect_mode == "zoom_120") { width *= 1.2f; height *= 1.2f; }
+                }
+                video_rect = {(kWidth - width) / 2, (kHeight - height) / 2, width, height};
+                video_draw_rect = video_rect;
+                if (video_rect.w > 0.0f && video_rect.h > 0.0f) {
+                    const float x0 = std::max(0.0f, video_rect.x);
+                    const float y0 = std::max(0.0f, video_rect.y);
+                    const float x1 = std::min(float(kWidth), video_rect.x + video_rect.w);
+                    const float y1 = std::min(float(kHeight), video_rect.y + video_rect.h);
+                    if (x1 > x0 && y1 > y0) {
+                        video_draw_uv = {
+                            (x0 - video_rect.x) / video_rect.w,
+                            (y0 - video_rect.y) / video_rect.h,
+                            (x1 - x0) / video_rect.w,
+                            (y1 - y0) / video_rect.h
+                        };
+                        video_draw_rect = {x0, y0, x1 - x0, y1 - y0};
+                    }
+                }
+                const auto vp = hui::gfx::fit_viewport(surface.width, surface.height);
+                const int dst_w = std::max(1, int(std::lround(video_rect.w * vp.scale)));
+                const int dst_h = std::max(1, int(std::lround(video_rect.h * vp.scale)));
+                const auto mode = VideoUpscaler::parse_mode(app.settings().video_upscaler);
+                const auto deband = VideoUpscaler::parse_deband(app.settings().video_deband);
+                const VideoUpscaler::PictureSettings picture{
+                    app.settings().video_brightness,
+                    app.settings().video_contrast,
+                    app.settings().video_saturation,
+                    app.settings().video_gamma
+                };
+                const bool hdr_active = hdr_pass && video.hdr_pq_texture_active();
+                if (texture) {
+                    if (app.w_video_compare != "none") {
+                        const auto left_mode = VideoUpscaler::parse_mode(app.w_video_compare);
+                        final_video_tex = upscaler.process_compare(
+                            texture, video.width(), video.height(), dst_w, dst_h,
+                            left_mode, mode, app.settings().video_sharpening,
+                            float(app.w_video_split_pct) / 100.0f, hdr_active, deband, picture);
+                    } else {
+                        final_video_tex = upscaler.process(
+                            texture, video.width(), video.height(), dst_w, dst_h,
+                            mode, app.settings().video_sharpening, hdr_active, deband, picture);
+                    }
+                }
+                upscaled_hdr_tex = hdr_active && final_video_tex != 0 && upscaler.active_last_frame();
                 // Conversion renders source row 0 into FBO row 0. Keep this
                 // UV direction so source row 0 is the top of the TV picture.
-                if (!hdr_pass && texture) base_list.image(texture, video_rect, hui::gfx::kFullUv, hui::gfx::Color::rgb(0xffffff));
+                if (!hdr_pass && final_video_tex) base_list.image(final_video_tex, video_draw_rect, video_draw_uv, hui::gfx::Color::rgb(0xffffff));
             } else if (fixture && !app.launch_image.empty()) {
                 if (const auto art = textures.get(app.launch_image))
                     base_list.image(art, {0, 0, kWidth, kHeight}, hui::gfx::kFullUv, hui::gfx::Color::rgb(0xffffff));
@@ -578,10 +641,11 @@ int run_interface(App& app, const Options& o) {
         if (ui.wants_glass()) {
             glass_background.clear();
             if (hdr_pass && app.watching() && video.has_frame()) {
-                const auto glass_video = hdr_out::glass_texture(video.texture(), video.hdr_planes_active(),
-                    video.hdr_planes_active() ? &video.hdr_planes() : nullptr);
+                const uint32_t hdr_tex = upscaled_hdr_tex ? final_video_tex : video.texture();
+                const VideoGl::HdrPlanes* hdr_planes = (!upscaled_hdr_tex && video.hdr_planes_active()) ? &video.hdr_planes() : nullptr;
+                const auto glass_video = hdr_out::glass_texture(hdr_tex, video.hdr_planes_active(), hdr_planes);
                 if (glass_video) {
-                    glass_background.image(glass_video, video_rect, hui::gfx::kFullUv, hui::gfx::Color::rgb(0xffffff));
+                    glass_background.image(glass_video, video_draw_rect, video_draw_uv, hui::gfx::Color::rgb(0xffffff));
                     renderer.glass_background(&glass_background);
                 }
             }
@@ -589,9 +653,11 @@ int run_interface(App& app, const Options& o) {
         }
         renderer.draw(overlay_list);
         if (hdr_pass) {
+            const uint32_t hdr_tex = upscaled_hdr_tex ? final_video_tex : video.texture();
+            const VideoGl::HdrPlanes* hdr_planes = (!upscaled_hdr_tex && video.hdr_planes_active()) ? &video.hdr_planes() : nullptr;
             if (hdr_out::present(renderer, surface.width, surface.height,
-                                 app.watching() ? video.texture() : 0, video_rect, 0, video.hdr_planes_active(),
-                                 app.watching() && video.hdr_planes_active() ? &video.hdr_planes() : nullptr)) return;
+                                 app.watching() ? hdr_tex : 0, video_rect, 0, video.hdr_planes_active(),
+                                 app.watching() ? hdr_planes : nullptr)) return;
             // prepare() checked the resources before enabling HDR. A later
             // compositor failure ends this session with a black frame, whose
             // all-zero RGB bytes are safe in either scan-out encoding.
@@ -727,9 +793,17 @@ int run_interface(App& app, const Options& o) {
             status["hdr"] = hdr_out::status(); status["hdr_scanout"] = hdr_out::scanout_hdr();
             diag_server::set_status(status.dump());
         }
-        if (new_video_frame || (hdr_source && video.hdr_planes_active() != hdr_requested)) {
+        const bool upscaler_active = app.settings().video_upscaler != "off" ||
+            app.settings().video_sharpening > 0 || app.w_video_compare != "none" ||
+            app.settings().video_deband != "off" || app.settings().video_brightness != 0 ||
+            app.settings().video_contrast != 100 || app.settings().video_saturation != 100 ||
+            app.settings().video_gamma != 100;
+        if (new_video_frame ||
+            (hdr_source && (video.hdr_planes_active() != hdr_requested ||
+                            (hdr_requested && video.hdr_pq_texture_active() != upscaler_active)))) {
             const auto upload_started = hui::sys::monotonic_us();
             video.set_hdr_output(hdr_requested);
+            video.set_hdr_pq_texture(upscaler_active);
             bool accepted = video.upload(frame);
             if (!accepted && hdr_requested) {
                 // A failed HDR texture must not turn a supported hardware

@@ -616,6 +616,7 @@ struct HomeUi::Impl {
     std::unordered_map<std::string, ui::ProgressBar> download_progress;
     ui::TabBar track_tabs;
     ui::Slider subtitle_delay;
+    ui::Form video_settings;
     ui::MediaControls media;
     ui::ProgressBar work, launch_work, directory_move;
     ui::Spinner spinner, launch_spinner, playback_spinner, directory_spinner;
@@ -921,6 +922,18 @@ struct HomeUi::Impl {
             return std::string(formatted);
         };
 
+        video_settings.style.row_height = 70;
+        video_settings.style.label_size = 24;
+        video_settings.style.value_size = 22;
+        video_settings.style.description_inline = false;
+        video_settings.style.highlight.kind = ui::HighlightKind::ring;
+        video_settings.style.highlight.color = Color::rgb(0xa58bf4);
+        video_settings.style.panel = false;
+        video_settings.style.on_page = false;
+        video_settings.style.label_ratio = .52f;
+        video_settings.style.control_width = 240;
+        video_settings.style.number_width = 110;
+        video_settings.style.padding = 16;
         media.style.layout = ui::MediaLayout::compact;
         media.style.show_art = false;
         media.style.show_shuffle = false;
@@ -1256,6 +1269,8 @@ struct HomeUi::Impl {
         component_theme(subtitles, reduced);
         component_theme(track_tabs, reduced);
         component_theme(subtitle_delay, reduced);
+        component_theme(video_settings, reduced);
+        video_settings.style.highlight.color = theme.accent;
         component_theme(media, reduced);
         component_theme(work, reduced);
         component_theme(launch_work, reduced);
@@ -1762,7 +1777,11 @@ struct HomeUi::Impl {
             settings_schema = std::move(schema);
             settings.clear();
             const auto section = [](const std::string& id) {
-                if (id == "display_resolution" || id == "display_refresh" || id == "hdr_output") return 1;
+                if (id == "display_resolution" || id == "display_refresh" || id == "hdr_output" ||
+                    id == "video_upscaler" || id == "video_sharpening" ||
+                    id == "video_deband" || id == "video_aspect" ||
+                    id == "video_brightness" || id == "video_contrast" ||
+                    id == "video_saturation" || id == "video_gamma") return 1;
                 if (id == "audio_languages" || id == "audio_passthrough") return 2;
                 if (id.rfind("subtitle_", 0) == 0 || id == "auto_subtitles") return 3;
                 if (id == "autoplay_next" || id == "next_episode_delay_seconds" || id == "seek_seconds" || id == "shoulder_seek_seconds" || id == "show_stats") return 4;
@@ -1788,7 +1807,9 @@ struct HomeUi::Impl {
                     auto& row = settings.add_slider(index, translated(source.label),
                         static_cast<float>(source.number), static_cast<float>(source.minimum),
                         static_cast<float>(source.maximum), static_cast<float>(source.step));
-                    if (source.id.find("volume") != std::string::npos || source.id == "subtitle_background_opacity") row.unit = " %";
+                    if (source.id.find("volume") != std::string::npos || source.id == "subtitle_background_opacity" ||
+                        source.id == "video_sharpening" || source.id == "video_contrast" ||
+                        source.id == "video_saturation" || source.id == "video_gamma") row.unit = " %";
                     else if (source.id == "subtitle_offset_ms") row.unit = " ms";
                     else if (source.id == "seek_seconds" || source.id == "shoulder_seek_seconds") row.unit = " s";
                 } else settings.add_action(index, translated(source.label));
@@ -2044,9 +2065,92 @@ struct HomeUi::Impl {
             const float delay = sign == std::string::npos ? 0 : number(app.m_delay.substr(sign));
             subtitle_delay.set_value(delay);
             subtitle_delay.set_active(delay_focus > 0);
+            const auto& prefs = app.settings();
+            if (video_settings.row_count() == 0) rebuild_video_settings();
+            video_settings.set_bounds(audio.bounds());
+            static constexpr const char* kUpscalerIds[] = {
+                "off", "lanczos", "fsr1", "fsrcnnx",
+                "a4k_restore_fsr1", "a4k_restore_lanczos",
+                "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+                "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+                "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+                "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
+            };
+            int up_idx = 0;
+            for (int i = 0; i < int(std::size(kUpscalerIds)); ++i) {
+                if (prefs.video_upscaler == kUpscalerIds[i]) { up_idx = i; break; }
+            }
+            video_settings.set_choice(0, up_idx);
+            video_settings.set_slider(1, static_cast<float>(prefs.video_sharpening));
+            static constexpr const char* kCompareIds[] = {
+                "none", "off", "lanczos", "fsr1", "fsrcnnx",
+                "a4k_restore_fsr1", "a4k_restore_lanczos",
+                "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+                "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+                "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+                "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
+            };
+            int cmp_idx = 0;
+            for (int i = 0; i < int(std::size(kCompareIds)); ++i) {
+                if (app.w_video_compare == kCompareIds[i]) { cmp_idx = i; break; }
+            }
+            video_settings.set_choice(2, cmp_idx);
+            video_settings.set_slider(3, static_cast<float>(app.w_video_split_pct));
+            static constexpr const char* kDebandIds[] = {"off", "low", "medium", "high"};
+            int deb_idx = 0;
+            for (int i = 0; i < int(std::size(kDebandIds)); ++i) {
+                if (prefs.video_deband == kDebandIds[i]) { deb_idx = i; break; }
+            }
+            video_settings.set_choice(4, deb_idx);
+            static constexpr const char* kAspectIds[] = {"fit", "fill", "stretch", "zoom_110", "zoom_120"};
+            int asp_idx = 0;
+            for (int i = 0; i < int(std::size(kAspectIds)); ++i) {
+                if (prefs.video_aspect == kAspectIds[i]) { asp_idx = i; break; }
+            }
+            video_settings.set_choice(5, asp_idx);
+            video_settings.set_slider(6, static_cast<float>(prefs.video_brightness));
+            video_settings.set_slider(7, static_cast<float>(prefs.video_contrast));
+            video_settings.set_slider(8, static_cast<float>(prefs.video_saturation));
+            video_settings.set_slider(9, static_cast<float>(prefs.video_gamma));
+            video_settings.set_active(app.m_col == 2 && delay_focus <= 0);
+            video_settings.style.highlight.kind = app.m_col == 2 && delay_focus <= 0
+                                                ? ui::HighlightKind::ring : ui::HighlightKind::none;
         } else if (tracks.is_open()) tracks.close(pending);
     }
 
+    void rebuild_video_settings() {
+        video_settings.clear();
+        video_settings.add_choice(0, "Upscaler", {
+            tr("Disattivato", "Off"), "Lanczos-2", "FSR 1.0", "FSRCNNX x2",
+            "A4K Restore + FSR 1.0", "A4K Restore + Lanczos-2",
+            "Anime4K A (Fast)", "Anime4K B (Fast)", "Anime4K C (Fast)",
+            "Anime4K A+A (Fast)", "Anime4K B+B (Fast)", "Anime4K C+A (Fast)",
+            "Anime4K A (HQ)", "Anime4K B (HQ)", "Anime4K C (HQ)",
+            "Anime4K A+A (HQ)", "Anime4K B+B (HQ)", "Anime4K C+A (HQ)"
+        }, 0);
+        video_settings.add_slider(1, tr("Nitidezza (CAS)", "Sharpening (CAS)"), 0, 0, 100, 10).unit = " %";
+        video_settings.add_choice(2, tr("Confronto diviso", "Split compare"), {
+            tr("Disattivato", "Off"), tr("Originale", "Original"),
+            "Lanczos-2", "AMD FSR 1.0", "FSRCNNX x2",
+            "A4K Restore + FSR 1.0", "A4K Restore + Lanczos-2",
+            "Anime4K A (Fast)", "Anime4K B (Fast)", "Anime4K C (Fast)",
+            "Anime4K A+A (Fast)", "Anime4K B+B (Fast)", "Anime4K C+A (Fast)",
+            "Anime4K A (HQ)", "Anime4K B (HQ)", "Anime4K C (HQ)",
+            "Anime4K A+A (HQ)", "Anime4K B+B (HQ)", "Anime4K C+A (HQ)"
+        }, 0);
+        video_settings.add_slider(3, tr("Posizione divisione", "Split position"), 50, 10, 90, 5).unit = " %";
+        video_settings.add_choice(4, tr("Debanding", "Debanding"), {
+            tr("Disattivato", "Off"), tr("Basso", "Low"), tr("Medio", "Medium"), tr("Alto", "High")
+        }, 0);
+        video_settings.add_choice(5, tr("Proporzioni", "Aspect / Zoom"), {
+            tr("Adatta", "Fit"), tr("Riempi", "Fill"), tr("Estendi", "Stretch"), "Zoom 110%", "Zoom 120%"
+        }, 0);
+        video_settings.add_slider(6, tr("Luminosità", "Brightness"), 0, -50, 50, 5);
+        video_settings.add_slider(7, tr("Contrasto", "Contrast"), 100, 50, 150, 5).unit = " %";
+        video_settings.add_slider(8, tr("Saturazione", "Saturation"), 100, 0, 200, 5).unit = " %";
+        video_settings.add_slider(9, tr("Gamma", "Gamma"), 100, 50, 150, 5).unit = " %";
+        video_settings.enter();
+    }
     void update(const App& app, float dt) {
         model = &app;
         const bool startup_visible = app.home_startup_visible();
@@ -2062,10 +2166,12 @@ struct HomeUi::Impl {
             const std::array<const char*, 5> en{{"Home", "Discover", "Library", "Downloads", "Settings"}};
             for (std::size_t i = 0; i < entries.size(); ++i) entries[i].label = italian() ? it[i] : en[i];
             nav.set_tabs(std::move(entries));
-            std::vector<ui::TabItem> tabs(2);
+            std::vector<ui::TabItem> tabs(3);
             tabs[0].label = "Audio";
             tabs[1].label = tr("Sottotitoli", "Subtitles");
+            tabs[2].label = "Video";
             track_tabs.set_tabs(std::move(tabs));
+            rebuild_video_settings();
             last_language = app.ui_language;
         }
         apply_theme(app.ui_high_contrast, app.ui_reduced_motion);
@@ -2242,7 +2348,7 @@ struct HomeUi::Impl {
         directories.update(dt); directory_path.update(dt); directory_spinner.update(dt); directory_move.update(dt);
         season.update(dt); sources.update(dt); episodes.update(dt); streams.update(dt);
         choices.update(dt); audio.update(dt); subtitles.update(dt);
-        track_tabs.update(dt); subtitle_delay.update(dt); media.update(dt);
+        track_tabs.update(dt); subtitle_delay.update(dt); video_settings.update(dt); media.update(dt);
         work.update(dt); launch_work.update(dt); spinner.update(dt); launch_spinner.update(dt);
         playback_spinner.update(dt); empty.update(dt);
         dropdown.update(dt); login_retry.update(dt);
@@ -2371,9 +2477,29 @@ struct HomeUi::Impl {
                     step.nav = input_frame.is_pressed(Action::jump_prev) ? Direction::left : Direction::right;
                     subtitle_delay.handle(step, feedback);
                     delay_focus = 1.4f;
-                } else if (input_frame.nav == Direction::left || input_frame.nav == Direction::right ||
-                           input_frame.is_pressed(Action::page_prev) || input_frame.is_pressed(Action::page_next)) {
-                    const int direction = input_frame.nav == Direction::left || input_frame.is_pressed(Action::page_prev) ? -1 : 1;
+                } else if (input_frame.is_pressed(Action::page_prev) || input_frame.is_pressed(Action::page_next)) {
+                    const int direction = input_frame.is_pressed(Action::page_prev) ? -1 : 1;
+                    track_tabs.step(direction, input_frame, feedback);
+                    delay_focus = 0;
+                } else if (app.m_col == 2) {
+                    delay_focus = 0;
+                    const Event event = video_settings.handle(input_frame, feedback);
+                    if (event == Event::changed) {
+                        const int id = video_settings.changed_id();
+                        if (id == 0) app.set_video_setting("video_upscaler", static_cast<float>(video_settings.choice_index(0)));
+                        else if (id == 1) app.set_video_setting("video_sharpening", video_settings.slider_value(1));
+                        else if (id == 2) app.set_video_setting("video_compare", static_cast<float>(video_settings.choice_index(2)));
+                        else if (id == 3) app.set_video_setting("video_split_pct", video_settings.slider_value(3));
+                        else if (id == 4) app.set_video_setting("video_deband", static_cast<float>(video_settings.choice_index(4)));
+                        else if (id == 5) app.set_video_setting("video_aspect", static_cast<float>(video_settings.choice_index(5)));
+                        else if (id == 6) app.set_video_setting("video_brightness", video_settings.slider_value(6));
+                        else if (id == 7) app.set_video_setting("video_contrast", video_settings.slider_value(7));
+                        else if (id == 8) app.set_video_setting("video_saturation", video_settings.slider_value(8));
+                        else if (id == 9) app.set_video_setting("video_gamma", video_settings.slider_value(9));
+                    }
+                    if (input_frame.nav != Direction::none || input_frame.is_pressed(Action::confirm)) return;
+                } else if (input_frame.nav == Direction::left || input_frame.nav == Direction::right) {
+                    const int direction = input_frame.nav == Direction::left ? -1 : 1;
                     track_tabs.step(direction, input_frame, feedback);
                     delay_focus = 0;
                 } else {
@@ -3071,7 +3197,11 @@ struct HomeUi::Impl {
                     tr("Nessuna traccia audio selezionabile.", "No selectable audio track."),
                     area.x + 18, area.y + 139, 27, area.w - 36, 36, theme.text_muted, 3);
             } else audio.draw(c);
-        } else subtitles.draw(c);
+        } else if (model->m_col == 1) {
+            subtitles.draw(c);
+        } else {
+            video_settings.draw(c);
+        }
         c.list.line(area.x, area.y + area.h - 134, area.x + area.w, area.y + area.h - 134, 1, theme.outline);
         subtitle_delay.draw(c);
     }
@@ -3232,6 +3362,47 @@ struct HomeUi::Impl {
             ui::paragraph(c.list, c.fonts.mono, plain_text(app.w_stats), 120, 112,
                           22, 1142, 30, Color::rgb(0xf6f3fc), 3);
         }
+        if (app.w_video_compare != "none" && !app.launch_visible) {
+            auto preset_label = [&](const std::string& id) -> std::string {
+                if (id == "off") return tr("Originale", "Original");
+                if (id == "lanczos") return "Lanczos-2";
+                if (id == "fsr1") return "AMD FSR 1.0";
+                if (id == "fsrcnnx") return "FSRCNNX x2";
+                if (id == "a4k_restore_fsr1") return "A4K Restore + FSR 1.0";
+                if (id == "a4k_restore_lanczos") return "A4K Restore + Lanczos-2";
+                if (id == "a4k_a_fast") return "Anime4K A (Fast)";
+                if (id == "a4k_b_fast") return "Anime4K B (Fast)";
+                if (id == "a4k_c_fast") return "Anime4K C (Fast)";
+                if (id == "a4k_aa_fast") return "Anime4K A+A (Fast)";
+                if (id == "a4k_bb_fast") return "Anime4K B+B (Fast)";
+                if (id == "a4k_ca_fast") return "Anime4K C+A (Fast)";
+                if (id == "a4k_a_hq") return "Anime4K A (HQ)";
+                if (id == "a4k_b_hq") return "Anime4K B (HQ)";
+                if (id == "a4k_c_hq") return "Anime4K C (HQ)";
+                if (id == "a4k_aa_hq") return "Anime4K A+A (HQ)";
+                if (id == "a4k_bb_hq") return "Anime4K B+B (HQ)";
+                if (id == "a4k_ca_hq") return "Anime4K C+A (HQ)";
+                return id;
+            };
+            const std::string left_lbl = preset_label(app.w_video_compare);
+            std::string right_lbl = preset_label(app.settings().video_upscaler);
+            if (app.settings().video_sharpening > 0) {
+                right_lbl += " + CAS " + std::to_string(app.settings().video_sharpening) + "%";
+            }
+            const float split_x = kWidth * (float(app.w_video_split_pct) / 100.0f);
+            const float pill_y = (app.ui_show_stats && !app.w_stats.empty() && !app.menu_visible) ? 204.0f : 44.0f;
+            const float pill_h = 40.0f;
+            const float left_w = std::clamp(float(left_lbl.size()) * 11.5f + 32.0f, 120.0f, 340.0f);
+            const float right_w = std::clamp(float(right_lbl.size()) * 11.5f + 32.0f, 120.0f, 400.0f);
+            const float left_x = std::max(32.0f, split_x - left_w - 16.0f);
+            const float right_x = std::min(kWidth - right_w - 32.0f, split_x + 16.0f);
+
+            c.list.rounded_rect({left_x, pill_y, left_w, pill_h}, 12, Color::rgb(0x000000, .72f));
+            text(c, c.fonts.semibold, left_lbl, left_x + 16, pill_y + 27, 20, theme.text, left_w - 32);
+
+            c.list.rounded_rect({right_x, pill_y, right_w, pill_h}, 12, Color::rgb(0x000000, .72f));
+            text(c, c.fonts.semibold, right_lbl, right_x + 16, pill_y + 27, 20, theme.accent, right_w - 32);
+        }
     }
     void paint_next_episode(Canvas& c, const App& app) const {
         if (!app.next_episode_visible) return;
@@ -3290,11 +3461,18 @@ struct HomeUi::Impl {
         } else if (app.launch_visible) {
             hint_row(c, theme, {{circle, tr("Annulla", "Cancel")}});
         } else if (app.watching()) {
-            if (app.menu_visible)
-                hint_row(c, theme, {{ui::Button::l1, tr("Audio / sottotitoli", "Audio / subtitles"), ui::Button::r1},
-                                    {cross, tr("Seleziona", "Select")},
-                                    {ui::Button::l2, tr("Ritardo", "Delay"), ui::Button::r2},
-                                    {circle, tr("Chiudi", "Close")}}, kFooter, 96, kWidth, true);
+            if (app.menu_visible) {
+                if (app.m_col == 2)
+                    hint_row(c, theme, {{ui::Button::l1, tr("Schede", "Tabs"), ui::Button::r1},
+                                        {dpad, tr("Regola", "Adjust")},
+                                        {ui::Button::l2, tr("Ritardo", "Delay"), ui::Button::r2},
+                                        {circle, tr("Chiudi", "Close")}}, kFooter, 96, kWidth, true);
+                else
+                    hint_row(c, theme, {{ui::Button::l1, tr("Audio / sottotitoli", "Audio / subtitles"), ui::Button::r1},
+                                        {cross, tr("Seleziona", "Select")},
+                                        {ui::Button::l2, tr("Ritardo", "Delay"), ui::Button::r2},
+                                        {circle, tr("Chiudi", "Close")}}, kFooter, 96, kWidth, true);
+            }
             // The ordinary playback legend is drawn inside the transport's
             // single glass panel by paint_playback_bar().
         } else if (app.view == "detail") {

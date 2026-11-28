@@ -29,6 +29,8 @@ public:
     void clear();
     void release();
     uint32_t texture() const;
+    int width() const { return width_; }
+    int height() const { return height_; }
     bool has_frame() const { return valid_; }
     double aspect() const { return aspect_; }
     double fps() const;
@@ -36,6 +38,10 @@ public:
     // HDR retains the source planes for direct final-pass PQ scanout. SDR
     // converts them into the ordinary RGBA8 texture. Next upload takes it.
     void set_hdr_output(bool on);
+    // When true and HDR output is active, also render the PQ-converted frame
+    // into an RGB10_A2 2D texture so GPU upscaling/sharpening can process it.
+    void set_hdr_pq_texture(bool on);
+    bool hdr_pq_texture_active() const { return valid_ && output_pq_ && output_ != 0; }
     static bool hdr_frame(const Player::VideoFrame& frame);
     // The last uploaded frame was HDR10 or HLG (Dolby Vision profile 5's
     // reshaped picture is tone mapped as before).
@@ -55,6 +61,7 @@ private:
     bool valid_ = false;
     bool dovi_active_ = false;
     bool source_hdr_ = false, hdr_output_ = false, output_pq_ = false;
+    bool hdr_pq_texture_ = false;
     HdrPlanes hdr_planes_{};
     double aspect_ = 16.0 / 9.0;
     int serial_ = -1;

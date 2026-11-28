@@ -19,7 +19,8 @@ enum Row {
     SubBackground, SubColor, SubEffect, SubFont, SubDelay,
     AudioLangs, Autoplay, NextEpisodeDelay, SeekStep, ShoulderSeekStep, Resolution, ReducedMotion, Contrast,
     ControllerLight, Sounds, Volume, Statistics, Addons, Reload, DiagServer, Exit,
-    AudioPassthrough, DisplayRefresh, HdrOutput, Count
+    AudioPassthrough, DisplayRefresh, HdrOutput, VideoUpscaler, VideoSharpening,
+    VideoDeband, VideoAspect, VideoBrightness, VideoContrast, VideoSaturation, VideoGamma, Count
 };
 
 struct LanguageChoice { const char* code; const char* italian; const char* english; };
@@ -233,6 +234,65 @@ void App::settings_refresh() {
         t("Passa la console in HDR10 mentre un video HDR10, HLG o Dolby Vision (profilo 7 o 8) è in riproduzione su uno schermo HDR. Richiede l'impostazione PS5 HDR: Attivo quando supportato.",
           "Switches the console to HDR10 while an HDR10, HLG or Dolby Vision (profile 7 or 8) video plays on an HDR display. Needs the PS5 setting HDR: On When Supported."));
     toggle(HdrOutput, settings_.hdr_output);
+    row(VideoUpscaler, "video_upscaler", t("Upscaling video GPU", "GPU video upscaler"),
+        t("Scala i video a risoluzione inferiore su GPU. Indipendente dalla nitidezza.",
+          "Upscales lower-resolution video on the GPU. Independent from sharpening."));
+    static constexpr const char* kUpscalerIds[] = {
+        "off", "lanczos", "fsr1", "fsrcnnx",
+        "a4k_restore_fsr1", "a4k_restore_lanczos",
+        "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+        "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+        "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+        "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
+    };
+    int upscaler_idx = 0;
+    for (int i = 0; i < int(std::size(kUpscalerIds)); ++i) {
+        if (settings_.video_upscaler == kUpscalerIds[i]) { upscaler_idx = i; break; }
+    }
+    choice(VideoUpscaler, {
+        t("Disattivato (Bilineare)", "Off (Bilinear)"),
+        "Lanczos-2", "AMD FSR 1.0 (EASU)", "FSRCNNX x2 (Live-Action)",
+        "Anime4K Restore + FSR 1.0", "Anime4K Restore + Lanczos-2",
+        "Anime4K A (Fast)", "Anime4K B (Fast)", "Anime4K C (Fast)",
+        "Anime4K A+A (Fast)", "Anime4K B+B (Fast)", "Anime4K C+A (Fast)",
+        "Anime4K A (HQ)", "Anime4K B (HQ)", "Anime4K C (HQ)",
+        "Anime4K A+A (HQ)", "Anime4K B+B (HQ)", "Anime4K C+A (HQ)"
+    }, upscaler_idx);
+    row(VideoSharpening, "video_sharpening", t("Nitidezza video (CAS)", "Video sharpening (CAS)"),
+        t("Passaggio finale AMD FidelityFX CAS applicato sopra qualsiasi upscaler (o da solo).",
+          "Final AMD FidelityFX CAS pass applied on top of any upscaler (or standalone)."));
+    slider(VideoSharpening, float(settings_.video_sharpening), 0, 100, 10, "%");
+    row(VideoDeband, "video_deband", t("Riduzione banding video", "Video debanding"),
+        t("Riduce il banding da compressione prima dell'upscaling.",
+          "Smooths compression banding before upscaling."));
+    static constexpr const char* kDebandIds[] = {"off", "low", "medium", "high"};
+    int deband_idx = 0;
+    for (int i = 0; i < int(std::size(kDebandIds)); ++i) {
+        if (settings_.video_deband == kDebandIds[i]) { deband_idx = i; break; }
+    }
+    choice(VideoDeband, {t("Disattivato", "Off"), t("Basso", "Low"), t("Medio", "Medium"), t("Alto", "High")}, deband_idx);
+    row(VideoAspect, "video_aspect", t("Proporzioni / Zoom video", "Video aspect / zoom"),
+        t("Controlla il ridimensionamento e il ritaglio dell'immagine.",
+          "Controls how the picture fits or fills the 16:9 screen."));
+    static constexpr const char* kAspectIds[] = {"fit", "fill", "stretch", "zoom_110", "zoom_120"};
+    int aspect_idx = 0;
+    for (int i = 0; i < int(std::size(kAspectIds)); ++i) {
+        if (settings_.video_aspect == kAspectIds[i]) { aspect_idx = i; break; }
+    }
+    choice(VideoAspect, {t("Adatta", "Fit"), t("Riempi (Ritaglia)", "Fill (Crop)"),
+                         t("Estendi", "Stretch"), "Zoom 110%", "Zoom 120%"}, aspect_idx);
+    row(VideoBrightness, "video_brightness", t("Luminosità video", "Video brightness"),
+        t("Regola la luminosità dell'immagine.", "Adjusts picture brightness."));
+    slider(VideoBrightness, float(settings_.video_brightness), -50, 50, 5, "");
+    row(VideoContrast, "video_contrast", t("Contrasto video", "Video contrast"),
+        t("Regola il contrasto dell'immagine.", "Adjusts picture contrast."));
+    slider(VideoContrast, float(settings_.video_contrast), 50, 150, 5, "%");
+    row(VideoSaturation, "video_saturation", t("Saturazione video", "Video saturation"),
+        t("Regola la saturazione dei colori.", "Adjusts color saturation."));
+    slider(VideoSaturation, float(settings_.video_saturation), 0, 200, 5, "%");
+    row(VideoGamma, "video_gamma", t("Gamma video", "Video gamma"),
+        t("Regola la curva gamma dei mezzitoni.", "Adjusts midtone gamma curve."));
+    slider(VideoGamma, float(settings_.video_gamma), 50, 150, 5, "%");
     row(DiagServer, "diagnostics_server", t("Server di diagnostica", "Diagnostics server"),
         t("Pubblica il registro dell'app via HTTP sulla porta 9029, per i test da un computer sulla stessa rete. Nessuna autenticazione: solo in casa.",
           "Serves the app log over HTTP on port 9029, for testing from a computer on the same network. No authentication: home networks only."));
@@ -274,12 +334,96 @@ void App::set_setting_value(int row, float value) {
     case AudioPassthrough: settings_.audio_passthrough = n != 0; break;
     case DisplayRefresh: settings_.display_refresh = std::clamp(n, 0, 2); break;
     case HdrOutput: settings_.hdr_output = n != 0; break;
+    case VideoUpscaler: {
+        static constexpr const char* values[] = {
+            "off", "lanczos", "fsr1", "fsrcnnx",
+            "a4k_restore_fsr1", "a4k_restore_lanczos",
+            "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+            "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+            "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+            "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
+        };
+        settings_.video_upscaler = values[std::clamp(n, 0, int(std::size(values)) - 1)];
+        break;
+    }
+    case VideoSharpening: settings_.video_sharpening = std::clamp(n, 0, 100); break;
+    case VideoDeband: {
+        static constexpr const char* values[] = {"off", "low", "medium", "high"};
+        settings_.video_deband = values[std::clamp(n, 0, int(std::size(values)) - 1)];
+        break;
+    }
+    case VideoAspect: {
+        static constexpr const char* values[] = {"fit", "fill", "stretch", "zoom_110", "zoom_120"};
+        settings_.video_aspect = values[std::clamp(n, 0, int(std::size(values)) - 1)];
+        break;
+    }
+    case VideoBrightness: settings_.video_brightness = std::clamp(n, -50, 50); break;
+    case VideoContrast: settings_.video_contrast = std::clamp(n, 50, 150); break;
+    case VideoSaturation: settings_.video_saturation = std::clamp(n, 0, 200); break;
+    case VideoGamma: settings_.video_gamma = std::clamp(n, 50, 150); break;
     case DiagServer: settings_.diagnostics_server = n != 0; break;
     default: return;
     }
     save_settings(); settings_refresh();
 }
 
+void App::set_video_setting(const std::string& id, float value) {
+    if (!std::isfinite(value)) return;
+    if (id == "video_compare") {
+        static constexpr const char* kCompareValues[] = {
+            "none", "off", "lanczos", "fsr1", "fsrcnnx",
+            "a4k_restore_fsr1", "a4k_restore_lanczos",
+            "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+            "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+            "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+            "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
+        };
+        const int idx = std::clamp(int(std::lround(value)), 0, int(std::size(kCompareValues)) - 1);
+        w_video_compare = kCompareValues[idx];
+        dirty_all();
+        return;
+    }
+    if (id == "video_split_pct") {
+        w_video_split_pct = std::clamp(int(std::lround(value)), 10, 90);
+        dirty_all();
+        return;
+    }
+    int row = -1;
+    if (id == "video_upscaler") row = VideoUpscaler;
+    else if (id == "video_sharpening") row = VideoSharpening;
+    else if (id == "video_deband") row = VideoDeband;
+    else if (id == "video_aspect") row = VideoAspect;
+    else if (id == "video_brightness") row = VideoBrightness;
+    else if (id == "video_contrast") row = VideoContrast;
+    else if (id == "video_saturation") row = VideoSaturation;
+    else if (id == "video_gamma") row = VideoGamma;
+    if (row >= 0) {
+        set_setting_value(row, value);
+        dirty_all();
+    }
+}
+
+void App::set_video_upscaler(const std::string& preset) {
+    static constexpr const char* kAllowed[] = {
+        "off", "lanczos", "fsr1", "fsrcnnx",
+        "a4k_restore_fsr1", "a4k_restore_lanczos",
+        "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
+        "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
+        "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
+        "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
+    };
+    std::string normalized = preset;
+    if (normalized == "anime4k_fast") normalized = "a4k_a_fast";
+    else if (normalized == "anime4k_hq") normalized = "a4k_a_hq";
+    bool valid = false;
+    for (const char* name : kAllowed) {
+        if (normalized == name) { valid = true; break; }
+    }
+    settings_.video_upscaler = valid ? normalized : "off";
+    save_settings();
+    settings_refresh();
+    dirty_all();
+}
 void App::settings_button(Btn button) {
     if (button == Btn::Up) { if (s_sel > 0) --s_sel; }
     else if (button == Btn::Down) { if (s_sel + 1 < Count) ++s_sel; }

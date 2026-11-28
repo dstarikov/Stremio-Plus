@@ -150,6 +150,14 @@ struct Settings {
 	int display_refresh = 0;  // Off, automatic, playback only.
 	bool audio_passthrough = false;
 	bool hdr_output = true;           // HDR10 scan-out while an HDR video plays (PS5)
+	std::string video_upscaler = "off"; // off, lanczos, fsr1, fsrcnnx, a4k_restore_{fsr1,lanczos}, a4k_{a,b,c,aa,bb,ca}_{fast,hq}
+	int video_sharpening = 0;         // 0..100 (step 10 %), independent CAS pass
+	std::string video_deband = "off"; // off, low, medium, high
+	int video_brightness = 0;         // -50..+50 (step 5)
+	int video_contrast = 100;         // 50..150 (step 5)
+	int video_saturation = 100;       // 0..200 (step 5)
+	int video_gamma = 100;            // 50..150 (step 5)
+	std::string video_aspect = "fit"; // fit, fill, stretch, zoom_110, zoom_120
 	bool diagnostics_server = false;  // HTTP log server on port 9029, for testing from a computer
 	int date_components = 15;  // Weekday, day, month, year; zero hides the date.
 	std::string date_format = "short";
@@ -174,6 +182,8 @@ public:
 	void input_submit();                     // its Done (a Return key)
 	void update();          // every frame, before the RmlUi update
 	void set_setting_value(int row, float number);
+	void set_video_setting(const std::string& id, float value);
+	void set_video_upscaler(const std::string& preset);
 	const Settings& settings() const { return settings_; }
 	bool take_video_frame(Player::VideoFrame& frame) { return watching_ && player_.take_frame(frame); }
 	std::string audio_output_status() const { return player_.audio_output_status(); }
@@ -273,6 +283,8 @@ public:
 	// Seconds of conservatively verified local media. -1 means unrestricted.
 	double w_seekable_until = -1;
 	std::string w_buffer_text, w_title, w_subtitle, w_progress = "0%", w_time, w_duration, w_tracks, w_stats;
+	std::string w_video_compare = "none"; // in-session split-screen left preset ("none" = off)
+	int w_video_split_pct = 50;           // 10..90 (step 5), in-session split divider %
 	int m_col = 0;
 	std::vector<UiMenuItem> m_audio, m_subs;
 	int m_audio_sel = 0, m_sub_sel = 0;

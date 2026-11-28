@@ -86,6 +86,8 @@ dependencies. Every library keeps its own license:
 | Fonts (`app/fonts/`) | Noto Sans and Noto Emoji (Google) | SIL Open Font License 1.1 (`app/fonts/OFL.txt`) |
 | Arabic font (`app/fonts/NotoNaskhArabicUI-*`) | Noto Naskh Arabic UI (Google), as shipped by [Nuvio PS5](https://github.com/theghostonline/Nuvio-PS5) | SIL Open Font License 1.1 (`app/fonts/NotoNaskhArabicUI-NOTICE.txt`) |
 | `app/ca-bundle.crt` | Mozilla's CA certificate list, as distributed by curl | MPL-2.0 |
+| `app/shaders/anime4k/` | [bloc97/Anime4K](https://github.com/bloc97/Anime4K) v4.0.1 GLSL shaders (`AutoDownscalePre` is Unlicense / public domain; CNN and Clamp shaders are Copyright (c) 2019-2021 bloc97) | MIT (and Unlicense for `AutoDownscalePre_x2`/`x4`) |
+| `app/shaders/fsrcnnx/` | [igv/FSRCNN-TensorFlow](https://github.com/igv/FSRCNN-TensorFlow) (`FSRCNNX_x2_8-0-4-1.glsl`, Copyright (C) 2017-2021 igv) | LGPL-3.0-or-later |
 | Launch background (`app/sce_sys/pic1*`) | panel 1 of `logo-presentation.png` from [Stremio/stremio-brand](https://github.com/Stremio/stremio-brand) | No explicit license file. The Stremio name, logo and artwork belong to their respective owners. |
 | Selected-tile background (`app/sce_sys/pic0*`) | Custom Stremio background artwork | No separate license specified; not covered by the project's code license. |
 
