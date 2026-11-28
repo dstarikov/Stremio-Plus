@@ -140,6 +140,7 @@ struct Settings {
 	std::string sub_size = "sub-m";
 	std::string sub_color = "white", sub_effect = "shadow", sub_font = "sans";
 	int sub_background_opacity = 70;
+	int sub_vertical_offset = 0;
 	std::string audio_langs = "ita, eng";
 	bool autoplay_next = true;
 	int next_episode_delay_seconds = 15;
@@ -174,6 +175,7 @@ public:
 	void input_submit();                     // its Done (a Return key)
 	void update();          // every frame, before the RmlUi update
 	void set_setting_value(int row, float number);
+	void set_subtitle_setting(const std::string& id, float value);
 	const Settings& settings() const { return settings_; }
 	bool take_video_frame(Player::VideoFrame& frame) { return watching_ && player_.take_frame(frame); }
 	std::string audio_output_status() const { return player_.audio_output_status(); }
