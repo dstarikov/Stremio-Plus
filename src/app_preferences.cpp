@@ -15,7 +15,7 @@
 
 namespace {
 enum Row {
-    Account, Language, DateComponents, DateFormat, TorrentSpeed, DownloadDirectory, SubLangs, AutoSubs, SubSize,
+    Account, SharedStremioLogin, Language, DateComponents, DateFormat, TorrentSpeed, DownloadDirectory, SubLangs, AutoSubs, SubSize,
     SubVerticalOffset, SubBackground, SubColor, SubEffect, SubFont, SubDelay,
     AudioLangs, Autoplay, NextEpisodeDelay, SeekStep, ShoulderSeekStep, StreamCache, Resolution, ReducedMotion, Contrast,
     ControllerLight, Sounds, Volume, Statistics, Addons, Reload, DiagServer, Exit,
@@ -139,6 +139,11 @@ void App::settings_refresh() {
                     : t("Accedi dal telefono con QR o codice. Le password non si inseriscono sulla TV.", "Sign in from your phone with a QR or link code."),
         signed_in() ? settings_.user_email
                     : t("Accedi", "Sign in"));
+    row(SharedStremioLogin, "shared_stremio_login",
+        t("Accesso Stremio condiviso", "Shared Stremio login"),
+        t("Usa lo stesso account Stremio per tutti i profili PlayStation su questa console.",
+          "Use the same Stremio account across all PlayStation profiles on this console."));
+    toggle(SharedStremioLogin, settings_.shared_stremio_login);
     row(Language, "ui_language", t("Lingua dell'interfaccia", "Interface language"), "");
     choice(Language, {t("Automatico (sistema)", "Automatic (system)"), "English", "Italiano"},
         settings_.ui_language_mode == "en" ? 1 : settings_.ui_language_mode == "it" ? 2 : 0);
@@ -254,6 +259,9 @@ void App::set_setting_value(int row, float value) {
     if (!std::isfinite(value)) return;
     const int n = int(std::lround(value));
     switch (row) {
+    case SharedStremioLogin:
+        apply_shared_stremio_login(n != 0);
+        return;
     case Language:
         settings_.ui_language_mode = n == 1 ? "en" : n == 2 ? "it" : "auto";
         settings_.ui_language = resolve_ui_language(settings_.ui_language_mode, system_ui_language_); break;
