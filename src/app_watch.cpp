@@ -478,6 +478,8 @@ void App::watch_stop(bool ended) {
 		detail_update_resume();
 		for (size_t i = 0; i < d_episodes.size() && i < d_season_videos_.size(); i++)
 			d_episodes[i].watched = watched(d_season_videos_[i]->id);
+	} else if (view == "home") {
+		refresh_home_cards();
 	}
 	dirty_all();
 }
@@ -540,6 +542,10 @@ void App::watch_save_progress(bool final) {
 	auto it = library_.find(w_item_.id);
 	if (it != library_.end()) {
 		item = it->second;
+		if (jbool(item, "removed") && !finished) item["temp"] = true;
+		if (jstr(item, "name").empty() && !w_item_.name.empty()) item["name"] = w_item_.name;
+		if (jstr(item, "type").empty() && !w_item_.type.empty()) item["type"] = w_item_.type;
+		if (jstr(item, "poster").empty() && !w_item_.poster.empty()) item["poster"] = w_item_.poster;
 	} else {
 		item = json{{"_id", w_item_.id},
 		            {"name", w_item_.name},
