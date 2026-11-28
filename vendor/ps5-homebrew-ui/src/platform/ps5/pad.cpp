@@ -93,6 +93,31 @@ bool Pad::open()
     const int pad_init = scePadInit();
     if (pad_init != 0)
         sys::log("[HUI] pad scePadInit=0x%08x", static_cast<unsigned>(pad_init));
+    return open_handle();
+}
+
+bool Pad::switch_user(int user)
+{
+    if (user < 0)
+        return false;
+    if (user == user_ && handle_ >= 0)
+        return true;
+    if (handle_ >= 0)
+    {
+        reset_light_bar();
+        const PadVibration stop{0, 0};
+        scePadSetVibration(handle_, &stop);
+        scePadClose(handle_);
+        handle_ = -1;
+    }
+    light_bar_ = 0xffffffffu;
+    light_bar_owned_ = false;
+    user_ = user;
+    return open_handle();
+}
+
+bool Pad::open_handle()
+{
     // The pad service can lag behind title start; retry briefly.
     for (int attempt = 0; attempt < 20; ++attempt)
     {

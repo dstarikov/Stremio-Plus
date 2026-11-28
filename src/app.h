@@ -158,6 +158,8 @@ struct Settings {
 	std::string ui_language = "en", ui_language_mode = "auto";
 	std::vector<std::string> extra_addons;
 	std::string auth_key, user_email;
+	bool shared_stremio_login = false;
+	bool profiles_migrated = false;
 };
 
 class App {
@@ -165,6 +167,10 @@ class App {
 public:
 	bool init(const std::string& base_dir, const std::string& data_dir, bool offline = false);
 	void shutdown();
+	void set_active_user_profile(const std::string& id, const std::string& name = "");
+	void switch_user_profile(const std::string& id, const std::string& name = "");
+	const std::string& active_user_profile() const { return active_profile_id_; }
+	const std::string& active_user_profile_name() const { return active_profile_name_; }
 
 	void on_button(Btn b);
 	void on_media_command(MediaCommand command);
@@ -328,6 +334,13 @@ private:
 	void save_settings();
 	void load_progress();
 	void save_progress();
+	bool using_shared_account() const { return settings_.shared_stremio_login || active_profile_id_.empty(); }
+	std::string account_file_path() const;
+	std::string progress_file_path() const;
+	void load_profile_account();
+	void save_profile_account();
+	void apply_shared_stremio_login(bool shared);
+	void reset_session_state();
 	void load_addons();
 	void on_addons_loaded();
 	void load_library();
@@ -515,6 +528,8 @@ private:
 
 	// -------------------------------------------------------------------
 	std::string base_dir_, data_dir_;
+	std::string active_profile_id_, active_profile_name_;
+	std::string shared_auth_key_, shared_user_email_;
 	bool offline_ = false;
 	int account_generation_ = 0;
 	bool settings_pending_ = false, settings_writing_ = false;

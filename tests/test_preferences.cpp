@@ -458,6 +458,31 @@ struct AppProtocolTest {
         expect(restored.settings_.auth_key == "fixture-account-token" && restored.settings_.user_email == "viewer@example.invalid",
                "forcing native playback preserves the signed-in account across migration and restart");
     }
+    static void shared_login_preference(const std::string& directory) {
+        const auto root = directory + "/shared-pref";
+        expect(make_dirs(root), "shared-pref directory exists");
+        App app; prepare(app, root);
+        app.settings_.ui_language = app.ui_language = "en";
+        app.settings_.ui_language_mode = "en";
+        app.settings_refresh();
+        const int idx = row(app, "shared_stremio_login");
+        expect(app.s_rows[idx].label == "Shared Stremio login", "English label for shared_stremio_login");
+        app.settings_.ui_language = app.ui_language = "it";
+        app.settings_.ui_language_mode = "it";
+        app.settings_refresh();
+        expect(app.s_rows[idx].label == "Accesso Stremio condiviso", "Italian label for shared_stremio_login");
+        app.s_sel = idx;
+        app.offline_ = false;
+        app.settings_button(Btn::Cross);
+        app.flush_settings(true);
+        expect(app.settings_.shared_stremio_login && app.s_rows[idx].on,
+               "toggling shared_stremio_login via Cross enables it");
+        json saved;
+        expect(load_json(root + "/settings.json", saved) && jbool(saved, "shared_stremio_login"),
+               "shared_stremio_login persists in settings.json");
+        App restored; prepare(restored, root); restored.load_settings();
+        expect(restored.settings_.shared_stremio_login, "shared_stremio_login restores on reload");
+    }
 };
 
 int main(int argc, char** argv) {
@@ -473,6 +498,7 @@ int main(int argc, char** argv) {
         AppProtocolTest::video_controls_and_persistence(argv[1]);
         AppProtocolTest::engine_policy_and_migration(argv[1]);
         AppProtocolTest::download_order(argv[1]);
+        AppProtocolTest::shared_login_preference(argv[1]);
         expect(unexpected_http == 0, "no HTTP is required to edit settings or navigate offline");
         std::cout << "PREFERENCES_TESTS_OK checks=" << checks << " real_http_requests=" << unexpected_http << '\n';
         return 0;

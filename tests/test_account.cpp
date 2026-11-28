@@ -111,7 +111,8 @@ void wrapped_addons(App*) { ++addons_reload; }
 void wrapped_library(App*) asm(WRAP_LIBRARY);
 void wrapped_library(App*) { ++library_reload; }
 std::string wrapped_art(App*, const std::string&, ArtKind, bool) asm(WRAP_ART);
-std::string wrapped_art(App*, const std::string&, ArtKind kind, bool) {
+std::string wrapped_art(App*, const std::string& url, ArtKind kind, bool) {
+    if (url.empty()) return "";
     expect(kind == ArtKind::Qr, "account flow requests QR artwork only");
     ++qr_requests;
     return "fixture-qr.rgba";
@@ -476,6 +477,111 @@ struct AppProtocolTest {
                "failed remote logout does not prevent showing a fresh login code");
         app.login_close();
     }
+    static void profile_isolation_and_migration(const std::string& directory) {
+        const auto root = directory + "/profile-isolation";
+        expect(make_dirs(root), "profile-isolation root directory exists");
+        expect(save_json(root + "/settings.json", json{{"auth_key", "LEGACY_AUTH"}, {"user_email", "legacy@example.test"}}),
+               "legacy single-user settings fixture saved");
+        expect(save_json(root + "/progress.json", json{
+            {"items", {{"tt001", {{"type", "movie"}, {"name", "Legacy Movie"}, {"poster", ""},
+                                  {"video_id", ""}, {"time", 120.0}, {"duration", 600.0}, {"updated", 100}}}}},
+            {"videos", json::object()},
+            {"watched", json::array({"tt001"})}}),
+            "legacy single-user progress fixture saved");
+
+        App app;
+        app.set_active_user_profile("ps5_1", "Alice");
+        expect(app.init(root, root, false), "first profile initializes with legacy migration");
+        flush_tasks();
+        expect(app.signed_in() && app.settings_.auth_key == "LEGACY_AUTH" &&
+               app.settings_.user_email == "legacy@example.test",
+               "first profile migrates legacy auth_key and email");
+        expect(app.progress_.count("tt001") == 1 && app.watched_.count("tt001") == 1,
+               "first profile migrates legacy progress and watched state");
+        expect(file_exists(root + "/profiles/ps5_1/account.json") &&
+               file_exists(root + "/profiles/ps5_1/progress.json"),
+               "migrated account and progress are written under profiles/ps5_1");
+        expect(jbool(saved(root), "profiles_migrated"),
+               "settings.json marks profiles_migrated=true after first migration");
+
+        app.library_["tt001"] = json{{"_id", "tt001"}};
+        auto create2 = creates.add(code("PS5_2_CODE"));
+        app.switch_user_profile("ps5_2", "Bob");
+        create2->release(); flush_tasks();
+        expect(!app.signed_in() && app.settings_.auth_key.empty() && app.settings_.user_email.empty(),
+               "second PS5 profile starts cleanly signed out");
+        expect(app.progress_.empty() && app.watched_.empty() && app.library_.empty(),
+               "switching to second profile clears progress, watched, and library");
+        expect(app.login_visible, "signed-out second profile opens login prompt");
+
+        active_code(app, "PS5_2_LOGIN");
+        auto approval2 = reads.add(approved("BROWSER_PS5_2"));
+        auto exchange2 = exchanges.add(approved("AUTH_PS5_2"));
+        auto user2 = users.add(profile("bob@example.test"));
+        app.login_poll();
+        approval2->release(); exchange2->release();
+        until([&] { return user2->entered.load(); }, "second profile user fetch");
+        user2->release();
+        flush_tasks();
+        expect(app.signed_in() && app.settings_.auth_key == "AUTH_PS5_2" &&
+               app.settings_.user_email == "bob@example.test",
+               "second profile signs into its own Stremio account");
+        app.progress_["tt002"] = Progress{"movie", "Bob Movie", "", "", 45.0, 500.0, 200};
+        app.library_["tt002"] = json{{"_id", "tt002"}};
+
+        app.switch_user_profile("ps5_1", "Alice");
+        flush_tasks();
+        expect(app.signed_in() && app.settings_.auth_key == "LEGACY_AUTH" &&
+               app.settings_.user_email == "legacy@example.test",
+               "switching back to ps5_1 restores Alice's Stremio account");
+        expect(app.progress_.count("tt001") == 1 && app.progress_.count("tt002") == 0,
+               "switching back to ps5_1 isolates progress");
+        expect(app.library_.count("tt002") == 0, "switching back to ps5_1 clears Bob's library");
+        app.shutdown(); flush_tasks();
+    }
+    static void shared_login_toggle(const std::string& directory) {
+        const auto root = directory + "/shared-login";
+        expect(make_dirs(root + "/profiles/ps5_1") && make_dirs(root + "/profiles/ps5_2"),
+               "shared-login profile directories exist");
+        expect(save_json(root + "/settings.json", json{{"profiles_migrated", true}, {"ui_language_mode", "en"}}),
+               "shared-login root settings saved");
+        expect(save_json(root + "/profiles/ps5_1/account.json", json{{"auth_key", "AUTH_ALICE"}, {"email", "alice@example.test"}}),
+               "Alice per-profile account saved");
+        expect(save_json(root + "/profiles/ps5_2/account.json", json{{"auth_key", "AUTH_BOB"}, {"email", "bob@example.test"}}),
+               "Bob per-profile account saved");
+
+        App app;
+        app.set_active_user_profile("ps5_1", "Alice");
+        expect(app.init(root, root, false), "shared-login test initializes on Alice");
+        flush_tasks();
+        expect(app.settings_.auth_key == "AUTH_ALICE", "Alice starts with her own login");
+
+        int shared_row = -1;
+        for (size_t i = 0; i < app.s_rows.size(); ++i)
+            if (app.s_rows[i].id == "shared_stremio_login") shared_row = int(i);
+        expect(shared_row >= 0, "shared_stremio_login setting row is exposed");
+
+        app.set_setting_value(shared_row, 1.0f);
+        flush_tasks();
+        expect(app.settings_.shared_stremio_login && app.settings_.auth_key == "AUTH_ALICE",
+               "enabling shared_stremio_login keeps Alice's login active as shared");
+
+        app.switch_user_profile("ps5_2", "Bob");
+        flush_tasks();
+        expect(app.signed_in() && app.settings_.auth_key == "AUTH_ALICE",
+               "switching to Bob while shared_stremio_login is enabled shares Alice's login");
+
+        app.set_setting_value(shared_row, 0.0f);
+        flush_tasks();
+        expect(!app.settings_.shared_stremio_login && app.settings_.auth_key == "AUTH_BOB",
+               "disabling shared_stremio_login restores Bob's isolated per-profile login");
+
+        app.switch_user_profile("ps5_1", "Alice");
+        flush_tasks();
+        expect(app.settings_.auth_key == "AUTH_ALICE",
+               "switching back to Alice restores Alice's isolated per-profile login");
+        app.shutdown(); flush_tasks();
+    }
 };
 
 int main(int argc, char** argv) {
@@ -494,6 +600,8 @@ int main(int argc, char** argv) {
         AppProtocolTest::late_profile_after_logout(argv[1]);
         AppProtocolTest::late_poll_after_logout(argv[1]);
         AppProtocolTest::logout_choices_and_stale_save(argv[1]);
+        AppProtocolTest::profile_isolation_and_migration(argv[1]);
+        AppProtocolTest::shared_login_toggle(argv[1]);
         expect(unexpected_http == 0, "no real HTTP requests escape the controlled account boundaries");
         expect(qr_requests > 0 && creates.calls > 0 && reads.calls > 0 && users.calls > 0 && logouts.calls > 0 && exchanges.calls >= 5,
                "every account boundary is exercised");
