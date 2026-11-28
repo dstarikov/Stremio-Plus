@@ -629,19 +629,55 @@ int run_interface(App& app, const Options& o) {
         // underneath a transparent interface, not drawn as an SDR image.
         const bool hdr_pass = target == 0 && hdr_out::scanout_hdr();
         hui::gfx::Rect video_rect{};
+        hui::gfx::Rect video_draw_rect{};
+        hui::gfx::Rect video_draw_uv = hui::gfx::kFullUv;
         uint32_t final_video_tex = 0;
         bool upscaled_hdr_tex = false;
         if (!hdr_pass) base_list.rounded_rect({0, 0, kWidth, kHeight}, 0, hui::gfx::Color::rgb(0));
         if (app.watching()) {
             const auto texture = video.texture();
             if (video.has_frame()) {
-                float width = kWidth, height = width / float(video.aspect());
-                if (height > kHeight) { height = kHeight; width = height * float(video.aspect()); }
-                video_rect = {(kWidth-width)/2, (kHeight-height)/2, width, height};
+                const float aspect = std::max(0.1f, float(video.aspect()));
+                const std::string& aspect_mode = app.settings().video_aspect;
+                float width = kWidth, height = width / aspect;
+                if (aspect_mode == "stretch") {
+                    width = kWidth;
+                    height = kHeight;
+                } else if (aspect_mode == "fill") {
+                    if (height < kHeight) { height = kHeight; width = height * aspect; }
+                } else {
+                    if (height > kHeight) { height = kHeight; width = height * aspect; }
+                    if (aspect_mode == "zoom_110") { width *= 1.1f; height *= 1.1f; }
+                    else if (aspect_mode == "zoom_120") { width *= 1.2f; height *= 1.2f; }
+                }
+                video_rect = {(kWidth - width) / 2, (kHeight - height) / 2, width, height};
+                video_draw_rect = video_rect;
+                if (video_rect.w > 0.0f && video_rect.h > 0.0f) {
+                    const float x0 = std::max(0.0f, video_rect.x);
+                    const float y0 = std::max(0.0f, video_rect.y);
+                    const float x1 = std::min(float(kWidth), video_rect.x + video_rect.w);
+                    const float y1 = std::min(float(kHeight), video_rect.y + video_rect.h);
+                    if (x1 > x0 && y1 > y0) {
+                        video_draw_uv = {
+                            (x0 - video_rect.x) / video_rect.w,
+                            (y0 - video_rect.y) / video_rect.h,
+                            (x1 - x0) / video_rect.w,
+                            (y1 - y0) / video_rect.h
+                        };
+                        video_draw_rect = {x0, y0, x1 - x0, y1 - y0};
+                    }
+                }
                 const auto vp = hui::gfx::fit_viewport(surface.width, surface.height);
                 const int dst_w = std::max(1, int(std::lround(video_rect.w * vp.scale)));
                 const int dst_h = std::max(1, int(std::lround(video_rect.h * vp.scale)));
                 const auto mode = VideoUpscaler::parse_mode(app.settings().video_upscaler);
+                const auto deband = VideoUpscaler::parse_deband(app.settings().video_deband);
+                const VideoUpscaler::PictureSettings picture{
+                    app.settings().video_brightness,
+                    app.settings().video_contrast,
+                    app.settings().video_saturation,
+                    app.settings().video_gamma
+                };
                 const bool hdr_active = hdr_pass && video.hdr_pq_texture_active();
                 if (texture) {
                     if (app.w_video_compare != "none") {
@@ -649,17 +685,17 @@ int run_interface(App& app, const Options& o) {
                         final_video_tex = upscaler.process_compare(
                             texture, video.width(), video.height(), dst_w, dst_h,
                             left_mode, mode, app.settings().video_sharpening,
-                            float(app.w_video_split_pct) / 100.0f, hdr_active);
+                            float(app.w_video_split_pct) / 100.0f, hdr_active, deband, picture);
                     } else {
                         final_video_tex = upscaler.process(
                             texture, video.width(), video.height(), dst_w, dst_h,
-                            mode, app.settings().video_sharpening, hdr_active);
+                            mode, app.settings().video_sharpening, hdr_active, deband, picture);
                     }
                 }
                 upscaled_hdr_tex = hdr_active && final_video_tex != 0 && upscaler.active_last_frame();
                 // Conversion renders source row 0 into FBO row 0. Keep this
                 // UV direction so source row 0 is the top of the TV picture.
-                if (!hdr_pass && final_video_tex) base_list.image(final_video_tex, video_rect, hui::gfx::kFullUv, hui::gfx::Color::rgb(0xffffff));
+                if (!hdr_pass && final_video_tex) base_list.image(final_video_tex, video_draw_rect, video_draw_uv, hui::gfx::Color::rgb(0xffffff));
             } else if (fixture && !app.launch_image.empty()) {
                 if (const auto art = textures.get(app.launch_image))
                     base_list.image(art, {0, 0, kWidth, kHeight}, hui::gfx::kFullUv, hui::gfx::Color::rgb(0xffffff));
@@ -676,7 +712,7 @@ int run_interface(App& app, const Options& o) {
                 const VideoGl::HdrPlanes* hdr_planes = (!upscaled_hdr_tex && video.hdr_planes_active()) ? &video.hdr_planes() : nullptr;
                 const auto glass_video = hdr_out::glass_texture(hdr_tex, video.hdr_planes_active(), hdr_planes);
                 if (glass_video) {
-                    glass_background.image(glass_video, video_rect, hui::gfx::kFullUv, hui::gfx::Color::rgb(0xffffff));
+                    glass_background.image(glass_video, video_draw_rect, video_draw_uv, hui::gfx::Color::rgb(0xffffff));
                     renderer.glass_background(&glass_background);
                 }
             }
@@ -842,7 +878,11 @@ int run_interface(App& app, const Options& o) {
             status["hdr"] = hdr_out::status(); status["hdr_scanout"] = hdr_out::scanout_hdr();
             diag_server::set_status(status.dump());
         }
-        const bool upscaler_active = app.settings().video_upscaler != "off" || app.settings().video_sharpening > 0 || app.w_video_compare != "none";
+        const bool upscaler_active = app.settings().video_upscaler != "off" ||
+            app.settings().video_sharpening > 0 || app.w_video_compare != "none" ||
+            app.settings().video_deband != "off" || app.settings().video_brightness != 0 ||
+            app.settings().video_contrast != 100 || app.settings().video_saturation != 100 ||
+            app.settings().video_gamma != 100;
         if (new_video_frame ||
             (hdr_source && (video.hdr_planes_active() != hdr_requested ||
                             (hdr_requested && video.hdr_pq_texture_active() != upscaler_active)))) {

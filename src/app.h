@@ -153,8 +153,14 @@ struct Settings {
 	int display_refresh = 0;  // Off, automatic, playback only.
 	bool audio_passthrough = false;
 	bool hdr_output = true;           // HDR10 scan-out while an HDR video plays (PS5)
-	std::string video_upscaler = "off"; // off, lanczos, fsr1, a4k_{a,b,c,aa,bb,ca}_{fast,hq}
+	std::string video_upscaler = "off"; // off, lanczos, fsr1, fsrcnnx, a4k_restore_{fsr1,lanczos}, a4k_{a,b,c,aa,bb,ca}_{fast,hq}
 	int video_sharpening = 0;         // 0..100 (step 10 %), independent CAS pass
+	std::string video_deband = "off"; // off, low, medium, high
+	int video_brightness = 0;         // -50..+50 (step 5)
+	int video_contrast = 100;         // 50..150 (step 5)
+	int video_saturation = 100;       // 0..200 (step 5)
+	int video_gamma = 100;            // 50..150 (step 5)
+	std::string video_aspect = "fit"; // fit, fill, stretch, zoom_110, zoom_120
 	bool diagnostics_server = false;  // HTTP log server on port 9029, for testing from a computer
 	int date_components = 15;  // Weekday, day, month, year; zero hides the date.
 	std::string date_format = "short";

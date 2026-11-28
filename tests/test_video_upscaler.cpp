@@ -106,6 +106,64 @@ int main(int argc, char** argv) {
         check(glGetError() == GL_NO_ERROR, "zero GL errors after FSR1");
         ++checks;
 
+        // 4b. FSRCNNX x2 (Live-Action) + CAS
+        out = up.process(src_tex, src_w, src_h, dst_w, dst_h, VideoUpscaler::UpscalerMode::Fsrcnnx, 25);
+        check(out != src_tex && up.active_last_frame() && up.output_width() == dst_w && up.output_height() == dst_h,
+              "FSRCNNX x2 + CAS");
+        {
+            const auto rgba = read_tex_rgba8(out, up.output_width(), up.output_height());
+            check(has_non_black(rgba), "FSRCNNX produced non-black output");
+        }
+        check(glGetError() == GL_NO_ERROR, "zero GL errors after FSRCNNX");
+        ++checks;
+
+        // 4c. Anime4K Restore + FSR 1.0 + CAS
+        out = up.process(src_tex, src_w, src_h, dst_w, dst_h, VideoUpscaler::UpscalerMode::A4kRestoreFsr1, 25);
+        check(out != src_tex && up.active_last_frame() && up.output_width() == dst_w && up.output_height() == dst_h,
+              "Anime4K Restore + FSR 1.0 + CAS");
+        {
+            const auto rgba = read_tex_rgba8(out, up.output_width(), up.output_height());
+            check(has_non_black(rgba), "A4kRestoreFsr1 produced non-black output");
+        }
+        check(glGetError() == GL_NO_ERROR, "zero GL errors after A4kRestoreFsr1");
+        ++checks;
+
+        // 4d. Anime4K Restore + Lanczos-2 + CAS
+        out = up.process(src_tex, src_w, src_h, dst_w, dst_h, VideoUpscaler::UpscalerMode::A4kRestoreLanczos, 25);
+        check(out != src_tex && up.active_last_frame() && up.output_width() == dst_w && up.output_height() == dst_h,
+              "Anime4K Restore + Lanczos-2 + CAS");
+        {
+            const auto rgba = read_tex_rgba8(out, up.output_width(), up.output_height());
+            check(has_non_black(rgba), "A4kRestoreLanczos produced non-black output");
+        }
+        check(glGetError() == GL_NO_ERROR, "zero GL errors after A4kRestoreLanczos");
+        ++checks;
+
+        // 4e. Debanding (low, medium, high) standalone and with upscaler
+        for (const char* dname : {"low", "medium", "high"}) {
+            const auto deb = VideoUpscaler::parse_deband(dname);
+            out = up.process(src_tex, src_w, src_h, dst_w, dst_h,
+                             VideoUpscaler::UpscalerMode::Off, 0, false, deb);
+            check(out != src_tex && up.active_last_frame() &&
+                  up.output_width() == src_w && up.output_height() == src_h, dname);
+            check(glGetError() == GL_NO_ERROR, "zero GL errors after deband");
+            ++checks;
+        }
+
+        // 4f. Picture controls (brightness, contrast, saturation, gamma)
+        {
+            VideoUpscaler::PictureSettings pic{10, 120, 130, 110};
+            out = up.process(src_tex, src_w, src_h, dst_w, dst_h,
+                             VideoUpscaler::UpscalerMode::Off, 0, false,
+                             VideoUpscaler::DebandMode::Off, pic);
+            check(out != src_tex && up.active_last_frame() &&
+                  up.output_width() == src_w && up.output_height() == src_h, "picture controls");
+            const auto rgba = read_tex_rgba8(out, up.output_width(), up.output_height());
+            check(has_non_black(rgba), "picture controls produced non-black output");
+            check(glGetError() == GL_NO_ERROR, "zero GL errors after picture controls");
+            ++checks;
+        }
+
         // 5. All 12 official Anime4K v4.0.1 presets + CAS
         const char* presets[] = {
             "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",

@@ -1799,7 +1799,10 @@ struct HomeUi::Impl {
             settings.clear();
             const auto section = [](const std::string& id) {
                 if (id == "display_resolution" || id == "display_refresh" || id == "hdr_output" ||
-                    id == "video_upscaler" || id == "video_sharpening") return 1;
+                    id == "video_upscaler" || id == "video_sharpening" ||
+                    id == "video_deband" || id == "video_aspect" ||
+                    id == "video_brightness" || id == "video_contrast" ||
+                    id == "video_saturation" || id == "video_gamma") return 1;
                 if (id == "audio_languages" || id == "audio_passthrough") return 2;
                 if (id.rfind("subtitle_", 0) == 0 || id == "auto_subtitles") return 3;
                 if (id == "autoplay_next" || id == "next_episode_delay_seconds" || id == "seek_seconds" || id == "shoulder_seek_seconds" || id == "stream_cache_mode" || id == "show_stats") return 4;
@@ -1826,7 +1829,8 @@ struct HomeUi::Impl {
                         static_cast<float>(source.number), static_cast<float>(source.minimum),
                         static_cast<float>(source.maximum), static_cast<float>(source.step));
                     if (source.id.find("volume") != std::string::npos || source.id == "subtitle_background_opacity" ||
-                        source.id == "video_sharpening") row.unit = " %";
+                        source.id == "video_sharpening" || source.id == "video_contrast" ||
+                        source.id == "video_saturation" || source.id == "video_gamma") row.unit = " %";
                     else if (source.id == "subtitle_offset_ms") row.unit = " ms";
                     else if (source.id == "subtitle_vertical_offset") row.unit = " px";
                     else if (source.id == "seek_seconds" || source.id == "shoulder_seek_seconds") row.unit = " s";
@@ -2107,7 +2111,8 @@ struct HomeUi::Impl {
             if (video_settings.row_count() == 0) rebuild_video_settings();
             video_settings.set_bounds(audio.bounds());
             static constexpr const char* kUpscalerIds[] = {
-                "off", "lanczos", "fsr1",
+                "off", "lanczos", "fsr1", "fsrcnnx",
+                "a4k_restore_fsr1", "a4k_restore_lanczos",
                 "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
                 "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
                 "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
@@ -2120,7 +2125,8 @@ struct HomeUi::Impl {
             video_settings.set_choice(0, up_idx);
             video_settings.set_slider(1, static_cast<float>(prefs.video_sharpening));
             static constexpr const char* kCompareIds[] = {
-                "none", "off", "lanczos", "fsr1",
+                "none", "off", "lanczos", "fsr1", "fsrcnnx",
+                "a4k_restore_fsr1", "a4k_restore_lanczos",
                 "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
                 "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
                 "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
@@ -2132,6 +2138,22 @@ struct HomeUi::Impl {
             }
             video_settings.set_choice(2, cmp_idx);
             video_settings.set_slider(3, static_cast<float>(app.w_video_split_pct));
+            static constexpr const char* kDebandIds[] = {"off", "low", "medium", "high"};
+            int deb_idx = 0;
+            for (int i = 0; i < int(std::size(kDebandIds)); ++i) {
+                if (prefs.video_deband == kDebandIds[i]) { deb_idx = i; break; }
+            }
+            video_settings.set_choice(4, deb_idx);
+            static constexpr const char* kAspectIds[] = {"fit", "fill", "stretch", "zoom_110", "zoom_120"};
+            int asp_idx = 0;
+            for (int i = 0; i < int(std::size(kAspectIds)); ++i) {
+                if (prefs.video_aspect == kAspectIds[i]) { asp_idx = i; break; }
+            }
+            video_settings.set_choice(5, asp_idx);
+            video_settings.set_slider(6, static_cast<float>(prefs.video_brightness));
+            video_settings.set_slider(7, static_cast<float>(prefs.video_contrast));
+            video_settings.set_slider(8, static_cast<float>(prefs.video_saturation));
+            video_settings.set_slider(9, static_cast<float>(prefs.video_gamma));
             video_settings.set_active(app.m_col == 3 && delay_focus <= 0);
             video_settings.style.highlight.kind = app.m_col == 3 && delay_focus <= 0
                                                 ? ui::HighlightKind::ring : ui::HighlightKind::none;
@@ -2141,7 +2163,8 @@ struct HomeUi::Impl {
     void rebuild_video_settings() {
         video_settings.clear();
         video_settings.add_choice(0, "Upscaler", {
-            tr("Disattivato", "Off"), "Lanczos-2", "FSR 1.0",
+            tr("Disattivato", "Off"), "Lanczos-2", "FSR 1.0", "FSRCNNX x2",
+            "A4K Restore + FSR 1.0", "A4K Restore + Lanczos-2",
             "Anime4K A (Fast)", "Anime4K B (Fast)", "Anime4K C (Fast)",
             "Anime4K A+A (Fast)", "Anime4K B+B (Fast)", "Anime4K C+A (Fast)",
             "Anime4K A (HQ)", "Anime4K B (HQ)", "Anime4K C (HQ)",
@@ -2150,13 +2173,24 @@ struct HomeUi::Impl {
         video_settings.add_slider(1, tr("Nitidezza (CAS)", "Sharpening (CAS)"), 0, 0, 100, 10).unit = " %";
         video_settings.add_choice(2, tr("Confronto diviso", "Split compare"), {
             tr("Disattivato", "Off"), tr("Originale", "Original"),
-            "Lanczos-2", "AMD FSR 1.0",
+            "Lanczos-2", "AMD FSR 1.0", "FSRCNNX x2",
+            "A4K Restore + FSR 1.0", "A4K Restore + Lanczos-2",
             "Anime4K A (Fast)", "Anime4K B (Fast)", "Anime4K C (Fast)",
             "Anime4K A+A (Fast)", "Anime4K B+B (Fast)", "Anime4K C+A (Fast)",
             "Anime4K A (HQ)", "Anime4K B (HQ)", "Anime4K C (HQ)",
             "Anime4K A+A (HQ)", "Anime4K B+B (HQ)", "Anime4K C+A (HQ)"
         }, 0);
         video_settings.add_slider(3, tr("Posizione divisione", "Split position"), 50, 10, 90, 5).unit = " %";
+        video_settings.add_choice(4, tr("Debanding", "Debanding"), {
+            tr("Disattivato", "Off"), tr("Basso", "Low"), tr("Medio", "Medium"), tr("Alto", "High")
+        }, 0);
+        video_settings.add_choice(5, tr("Proporzioni", "Aspect / Zoom"), {
+            tr("Adatta", "Fit"), tr("Riempi", "Fill"), tr("Estendi", "Stretch"), "Zoom 110%", "Zoom 120%"
+        }, 0);
+        video_settings.add_slider(6, tr("Luminosità", "Brightness"), 0, -50, 50, 5);
+        video_settings.add_slider(7, tr("Contrasto", "Contrast"), 100, 50, 150, 5).unit = " %";
+        video_settings.add_slider(8, tr("Saturazione", "Saturation"), 100, 0, 200, 5).unit = " %";
+        video_settings.add_slider(9, tr("Gamma", "Gamma"), 100, 50, 150, 5).unit = " %";
         video_settings.enter();
     }
 
@@ -2538,6 +2572,12 @@ struct HomeUi::Impl {
                         else if (id == 1) app.set_video_setting("video_sharpening", video_settings.slider_value(1));
                         else if (id == 2) app.set_video_setting("video_compare", static_cast<float>(video_settings.choice_index(2)));
                         else if (id == 3) app.set_video_setting("video_split_pct", video_settings.slider_value(3));
+                        else if (id == 4) app.set_video_setting("video_deband", static_cast<float>(video_settings.choice_index(4)));
+                        else if (id == 5) app.set_video_setting("video_aspect", static_cast<float>(video_settings.choice_index(5)));
+                        else if (id == 6) app.set_video_setting("video_brightness", video_settings.slider_value(6));
+                        else if (id == 7) app.set_video_setting("video_contrast", video_settings.slider_value(7));
+                        else if (id == 8) app.set_video_setting("video_saturation", video_settings.slider_value(8));
+                        else if (id == 9) app.set_video_setting("video_gamma", video_settings.slider_value(9));
                     }
                     if (input_frame.nav != Direction::none || input_frame.is_pressed(Action::confirm)) return;
                 } else if (input_frame.nav == Direction::left || input_frame.nav == Direction::right) {
@@ -3437,6 +3477,9 @@ struct HomeUi::Impl {
                 if (id == "off") return tr("Originale", "Original");
                 if (id == "lanczos") return "Lanczos-2";
                 if (id == "fsr1") return "AMD FSR 1.0";
+                if (id == "fsrcnnx") return "FSRCNNX x2";
+                if (id == "a4k_restore_fsr1") return "A4K Restore + FSR 1.0";
+                if (id == "a4k_restore_lanczos") return "A4K Restore + Lanczos-2";
                 if (id == "a4k_a_fast") return "Anime4K A (Fast)";
                 if (id == "a4k_b_fast") return "Anime4K B (Fast)";
                 if (id == "a4k_c_fast") return "Anime4K C (Fast)";

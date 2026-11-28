@@ -42,6 +42,9 @@ private:
         std::string height_expr;
         std::string when_expr;
         int components = 4;
+        float offset_x = 0.0f;
+        float offset_y = 0.0f;
+        bool has_offset = false;
         std::string glsl_body;
 
         uint32_t program = 0;

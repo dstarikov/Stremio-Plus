@@ -359,8 +359,11 @@ struct AppProtocolTest {
         expect(make_dirs(profile), "video settings fixture directory is created");
         App app; prepare(app, profile);
         expect(app.settings_.display_refresh == 0 && !app.settings_.audio_passthrough &&
-               app.settings_.video_upscaler == "off" && app.settings_.video_sharpening == 0,
-               "HDMI changes, passthrough, upscaler and sharpening default to off/zero");
+               app.settings_.video_upscaler == "off" && app.settings_.video_sharpening == 0 &&
+               app.settings_.video_deband == "off" && app.settings_.video_aspect == "fit" &&
+               app.settings_.video_brightness == 0 && app.settings_.video_contrast == 100 &&
+               app.settings_.video_saturation == 100 && app.settings_.video_gamma == 100,
+               "HDMI changes, passthrough, upscaler, sharpening, deband, aspect and picture controls default");
         for (const auto& language : {"it", "en"}) {
             app.settings_.ui_language = language; app.settings_refresh();
             expect(std::any_of(app.s_rows.begin(), app.s_rows.end(), [](const auto& setting) {
@@ -387,11 +390,20 @@ struct AppProtocolTest {
         app.set_video_setting("video_sharpening", 150);
         expect(app.settings_.video_sharpening == 100, "video sharpening clamps above 100");
         app.set_video_setting("video_sharpening", 60);
+        app.set_video_setting("video_deband", 2);
+        app.set_video_setting("video_aspect", 1);
+        app.set_video_setting("video_brightness", 15);
+        app.set_video_setting("video_contrast", 120);
+        app.set_video_setting("video_saturation", 130);
+        app.set_video_setting("video_gamma", 90);
         app.offline_ = false; app.save_settings(); app.flush_settings(true);
         App restored; prepare(restored, profile); restored.load_settings(); restored.settings_refresh();
         expect(restored.settings_.display_refresh == 2 && restored.settings_.audio_passthrough &&
-               restored.settings_.video_upscaler == "a4k_aa_hq" && restored.settings_.video_sharpening == 60,
-               "HDMI, audio, upscaler and sharpening options survive a real settings file round trip");
+               restored.settings_.video_upscaler == "a4k_aa_hq" && restored.settings_.video_sharpening == 60 &&
+               restored.settings_.video_deband == "medium" && restored.settings_.video_aspect == "fill" &&
+               restored.settings_.video_brightness == 15 && restored.settings_.video_contrast == 120 &&
+               restored.settings_.video_saturation == 130 && restored.settings_.video_gamma == 90,
+               "HDMI, audio, upscaler, sharpening, deband, aspect and picture options survive a real settings file round trip");
         restored.set_setting_value(row(restored, "display_refresh"), std::numeric_limits<float>::infinity());
         restored.set_video_setting("video_sharpening", std::numeric_limits<float>::quiet_NaN());
         expect(restored.settings_.display_refresh == 2 && restored.settings_.video_sharpening == 60,
