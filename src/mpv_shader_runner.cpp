@@ -262,6 +262,18 @@ const MpvShaderRunner::ShaderFile* MpvShaderRunner::get_or_load(const std::strin
                 current.when_expr = val;
             } else if (key == "COMPONENTS") {
                 current.components = std::clamp(std::atoi(val.c_str()), 1, 4);
+            } else if (key == "OFFSET") {
+                std::istringstream oiss(val);
+                float ox = 0.0f, oy = 0.0f;
+                if (oiss >> ox >> oy) {
+                    current.offset_x = ox;
+                    current.offset_y = oy;
+                    current.has_offset = (ox != 0.0f || oy != 0.0f);
+                } else if (val == "ALIGN") {
+                    current.offset_x = 0.0f;
+                    current.offset_y = 0.0f;
+                    current.has_offset = false;
+                }
             }
         } else {
             if (!in_pass) continue;
@@ -290,7 +302,8 @@ bool MpvShaderRunner::ensure_program(Pass& pass) {
     std::ostringstream frag;
     frag << "in vec2 uv;\n"
          << "out vec4 frag_color;\n"
-         << "uniform float random;\n";
+         << "uniform float random;\n"
+         << "uniform vec2 u_offset;\n";
 
     bool has_hooked = false;
     bool has_main = false;
@@ -300,9 +313,9 @@ bool MpvShaderRunner::ensure_program(Pass& pass) {
         frag << "uniform sampler2D " << b << "_raw;\n"
              << "uniform vec2 " << b << "_size;\n"
              << "uniform vec2 " << b << "_pt;\n"
-             << "#define " << b << "_pos uv\n"
+             << "#define " << b << "_pos (uv + u_offset * " << b << "_pt)\n"
              << "#define " << b << "_tex(pos) texture(" << b << "_raw, pos)\n"
-             << "#define " << b << "_texOff(off) texture(" << b << "_raw, uv + (off) * " << b << "_pt)\n";
+             << "#define " << b << "_texOff(off) texture(" << b << "_raw, uv + (u_offset + (off)) * " << b << "_pt)\n";
     }
     if (has_hooked && !has_main) {
         frag << "#define MAIN_raw HOOKED_raw\n"
@@ -411,6 +424,8 @@ MpvShaderRunner::Result MpvShaderRunner::run_chain(
     dims["NATIVE"] = {src_w, src_h};
     textures["MAIN"] = {src_tex, src_w, src_h};
     dims["MAIN"] = {src_w, src_h};
+    textures["LUMA"] = {src_tex, src_w, src_h};
+    dims["LUMA"] = {src_w, src_h};
 
     const TexDim output_dim{dst_w, dst_h};
 
@@ -420,7 +435,8 @@ MpvShaderRunner::Result MpvShaderRunner::run_chain(
         ShaderFile& sf = shaders_[path];
 
         for (auto& pass : sf.passes) {
-            const TexDim hooked_dim = dims["MAIN"];
+            const std::string& hook_key = (!pass.hook.empty() && dims.count(pass.hook)) ? pass.hook : std::string("MAIN");
+            const TexDim hooked_dim = dims[hook_key];
 
             if (!pass.when_expr.empty()) {
                 bool ok = false;
@@ -451,7 +467,7 @@ MpvShaderRunner::Result MpvShaderRunner::run_chain(
                 return fail;
             }
 
-            const std::string save_name = pass.save.empty() ? "MAIN" : pass.save;
+            const std::string save_name = pass.save.empty() ? hook_key : pass.save;
             Target* out_target = nullptr;
             TargetPair* out_pair = nullptr;
             int next_slot = 0;
@@ -475,10 +491,12 @@ MpvShaderRunner::Result MpvShaderRunner::run_chain(
 
             const GLint rand_loc = glGetUniformLocation(pass.program, "random");
             if (rand_loc >= 0) glUniform1f(rand_loc, 0.5f);
+            const GLint off_loc = glGetUniformLocation(pass.program, "u_offset");
+            if (off_loc >= 0) glUniform2f(off_loc, pass.offset_x, pass.offset_y);
 
             int unit = 0;
             for (const auto& b : pass.binds) {
-                const std::string& lookup = (b == "HOOKED") ? std::string("MAIN") : b;
+                const std::string& lookup = (b == "HOOKED") ? hook_key : b;
                 auto tex_it = textures.find(lookup);
                 if (tex_it == textures.end() || !tex_it->second.tex) {
                     return fail;
@@ -510,6 +528,10 @@ MpvShaderRunner::Result MpvShaderRunner::run_chain(
             }
             textures[save_name] = {out_target->tex, out_w, out_h};
             dims[save_name] = {out_w, out_h};
+            if (save_name == hook_key && save_name != "MAIN") {
+                textures["MAIN"] = {out_target->tex, out_w, out_h};
+                dims["MAIN"] = {out_w, out_h};
+            }
         }
     }
 

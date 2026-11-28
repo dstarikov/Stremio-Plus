@@ -209,7 +209,8 @@ void App::load_settings() {
         if (raw_upscaler == "anime4k_fast") raw_upscaler = "a4k_a_fast";
         else if (raw_upscaler == "anime4k_hq") raw_upscaler = "a4k_a_hq";
         settings_.video_upscaler = "off";
-        for (const char* allowed : {"off", "lanczos", "fsr1",
+        for (const char* allowed : {"off", "lanczos", "fsr1", "fsrcnnx",
+                                    "a4k_restore_fsr1", "a4k_restore_lanczos",
                                     "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
                                     "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
                                     "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
@@ -218,6 +219,16 @@ void App::load_settings() {
         }
         const double video_sharp = jnum(j, "video_sharpening", 0);
         settings_.video_sharpening = std::isfinite(video_sharp) ? std::clamp(int(std::lround(video_sharp)), 0, 100) : 0;
+        settings_.video_deband = known("video_deband", "off", {"off", "low", "medium", "high"});
+        const double v_bright = jnum(j, "video_brightness", 0);
+        settings_.video_brightness = std::isfinite(v_bright) ? std::clamp(int(std::lround(v_bright)), -50, 50) : 0;
+        const double v_cont = jnum(j, "video_contrast", 100);
+        settings_.video_contrast = std::isfinite(v_cont) ? std::clamp(int(std::lround(v_cont)), 50, 150) : 100;
+        const double v_sat = jnum(j, "video_saturation", 100);
+        settings_.video_saturation = std::isfinite(v_sat) ? std::clamp(int(std::lround(v_sat)), 0, 200) : 100;
+        const double v_gam = jnum(j, "video_gamma", 100);
+        settings_.video_gamma = std::isfinite(v_gam) ? std::clamp(int(std::lround(v_gam)), 50, 150) : 100;
+        settings_.video_aspect = known("video_aspect", "fit", {"fit", "fill", "stretch", "zoom_110", "zoom_120"});
         settings_.diagnostics_server = jbool(j, "diagnostics_server", false);
 
 		const json& ex = jobj(j, "extra_addons");
@@ -315,6 +326,12 @@ void App::flush_settings(bool synchronous) {
         {"hdr_output", settings_.hdr_output},
         {"video_upscaler", settings_.video_upscaler},
         {"video_sharpening", settings_.video_sharpening},
+        {"video_deband", settings_.video_deband},
+        {"video_brightness", settings_.video_brightness},
+        {"video_contrast", settings_.video_contrast},
+        {"video_saturation", settings_.video_saturation},
+        {"video_gamma", settings_.video_gamma},
+        {"video_aspect", settings_.video_aspect},
         {"diagnostics_server", settings_.diagnostics_server},
         {"subtitle_offset_ms", settings_.subtitle_offset_ms},
         {"display_output_mode", display_output_preference_name(settings_.display_resolution)},
