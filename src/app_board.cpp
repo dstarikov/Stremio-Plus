@@ -104,6 +104,7 @@ void App::refresh_library_membership() {
 	refresh_search_cards();
 	for (size_t i = 0; i < disc_cards.size() && i < disc_items_.size(); ++i)
 		disc_cards[i].in_library = in_library(disc_items_[i].id);
+	if (view == "detail") d_in_library = in_library(d_item_.id);
 	library_refresh();
 	dirty_all();
 }

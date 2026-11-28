@@ -465,6 +465,22 @@ int main(int argc, char** argv) {
     check(!ui.wants_glass() && app.d_streams.front().desc == raw_description,
           "provider information closes and retains raw add-on metadata");
 
+    std::fprintf(stderr, "UI checks: detail library button\n");
+    check(load_preview_fixture(app, "streams", argv[2]), "load streams fixture for detail library");
+    check(!app.d_library_focus, "streams fixture starts without detail library focus");
+    send(D::up);
+    check(app.d_library_focus && app.d_zone == "streams", "Up from first stream focuses detail library button");
+    send(D::none, A::north);
+    check(!ui.wants_glass() && app.d_library_focus, "Triangle does not open source_info while detail library is focused");
+    send(D::down);
+    check(!app.d_library_focus && app.d_zone == "streams", "Down returns focus from detail library to streams");
+    check(load_preview_fixture(app, "episodes", argv[2]), "load episodes fixture for detail library");
+    check(app.d_zone == "episodes" && !app.d_library_focus, "episodes fixture starts in episodes without library focus");
+    send(D::up);
+    check(app.d_library_focus, "Up from episodes focuses detail library button");
+    send(D::none, A::back);
+    check(!app.d_library_focus && app.view == "detail", "Circle exits detail library focus without leaving detail");
+
     const std::string old_view = app.view;
     check(!load_preview_fixture(app, "unknown", argv[2]) && app.view == old_view,
           "invalid capture scenario cannot alter model");
