@@ -18,7 +18,7 @@ while depth:
 folder = root / 'build/tests/seek-responsiveness'
 folder.mkdir(parents=True, exist_ok=True)
 (folder / 'seek_reopen_body.inc').write_text(source[start:end] + '\n')
-first = source.index('                    const auto seek = seek_requests.take_ready(')
+first = source.index('                    const auto seek_now = libvlc_clock();')
 last = source.index('                    if (seeking && native_position_known)', first)
 (folder / 'seek_dispatch_body.inc').write_text(source[first:last])
 binary = folder / 'test'

@@ -8,6 +8,7 @@
 #include "tasks.h"
 #include "core/input.hpp"
 #include "ui/feedback.hpp"
+#include "ui/components/text_field.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -84,6 +85,9 @@ int main(int argc, char** argv) {
     check(app.s_sel == setting("hdr_output"), "Video and Display steps to HDR output");
     send(D::down);
     check(app.s_sel == setting("video_upscaler"), "Video and Display steps to GPU video upscaler");
+    send(D::none, A::confirm);
+    check(app.dd_visible, "Settings opens the shared layer editor");
+    send(D::none, A::back);
     send(D::down);
     check(app.s_sel == setting("video_sharpening"), "Video and Display steps to video sharpening");
     send(D::down);
@@ -98,6 +102,15 @@ int main(int argc, char** argv) {
     check(app.s_sel == setting("video_saturation"), "Video and Display steps to video saturation");
     send(D::down);
     check(app.s_sel == setting("video_gamma"), "Video and Display steps to video gamma");
+    send(D::down);
+    check(app.s_sel == setting("oled_dimmer_minutes"), "Video and Display steps to the OLED pause dimmer");
+    send(D::none, A::confirm);
+    send(D::down);
+    send(D::none, A::confirm);
+    check(app.settings().oled_dimmer_minutes == 5, "OLED pause dimmer selects 5 minutes");
+    send(D::none, A::confirm);
+    send(D::up);
+    send(D::none, A::confirm);
     send(D::down);
     check(app.s_sel == setting("audio_languages"), "form headers cannot take focus between display and audio controls");
     send(D::down);
@@ -141,6 +154,13 @@ int main(int argc, char** argv) {
           "maximum profile can be restored without opening a keyboard");
 
     std::fprintf(stderr, "UI checks: UTF-8 keyboard\n");
+    hui::ui::TextField query;
+    query.set_text("città");
+    check(query.move_caret(-1) && query.insert(" ") && query.text() == "citt à",
+          "keyboard inserts before a multibyte character at the selected caret");
+    check(query.backspace() && query.text() == "città" && query.move_caret(1) &&
+              query.backspace() && query.text() == "citt",
+          "keyboard deletes whole UTF-8 characters at the selected caret");
     send(D::none, A::north);
     check(app.view == "search" && app.input_visible_, "Search opens the controller keyboard");
     app.replace_input("città");
@@ -173,7 +193,7 @@ int main(int argc, char** argv) {
     send(D::left);
     check(app.zone != "nav" && app.nav_sel == 2, "left boundary cannot focus or change the top sections");
 
-    std::fprintf(stderr, "UI checks: shoulder-only top sections and Search page\n");
+    std::fprintf(stderr, "UI checks: directional top sections and Search page\n");
     check(load_preview_fixture(app, "home", argv[2]), "load home navigation fixture");
     send(D::none, A::menu);
     check(app.view == "home" && !app.input_visible_ && app.zone == "content",
@@ -181,7 +201,16 @@ int main(int argc, char** argv) {
     app.on_button(Btn::R3);
     check(app.view == "home" && !app.input_visible_, "R3 is not a second Search shortcut");
     send(D::up);
-    check(app.zone == "content" && app.nav_sel == 0, "up from first shelf cannot focus the header");
+    check(app.zone == "nav" && app.nav_sel == 0, "Up from first shelf focuses the header");
+    send(D::right);
+    check(app.zone == "nav" && app.view == "home", "Right on header moves focus without changing pages");
+    send(D::none, A::confirm);
+    check(app.view == "search" && app.input_visible_, "Remote opens first Search from the header");
+    send(D::none, A::back);
+    send(D::up);
+    send(D::right);
+    send(D::none, A::confirm);
+    check(app.view == "discover" && app.zone != "nav", "Select commits the focused section");
     check(load_preview_fixture(app, "home", argv[2]), "restore public shelf model");
     send(D::right);
     check(app.nav_sel == 0 && app.view == "home", "horizontal cover navigation cannot switch sections");
@@ -207,6 +236,25 @@ int main(int argc, char** argv) {
           "canceling query keeps the real Search page accessible");
     send(D::left);
     check(app.view == "home" && app.zone == "content", "leaving Search returns to Home without header focus");
+    check(load_preview_fixture(app, "search", argv[2]), "load Search results fixture");
+    send(D::up);
+    check(app.zone == "searchbox" && !app.input_visible_, "Up from the first result focuses the Search field");
+    send(D::down);
+    check(app.zone == "content" && app.search_row == 0, "Down from the Search field restores result focus");
+    send(D::up);
+    send(D::none, A::confirm);
+    check(app.input_visible_ && app.input_value == "Interstellar", "Confirm on the focused Search field edits the query");
+    send(D::none, A::back);
+    send(D::none, A::page_prev);
+    check(app.view == "home" && app.section_index() == 0, "L1 from Search goes to Home");
+    send(D::none, A::page_next);
+    check(app.view == "search" && app.section_index() == 1 && app.search_query == "Interstellar" &&
+          !app.search_rows.empty() && !app.input_visible_, "R1 returns to the existing Search results");
+    send(D::none, A::page_next);
+    check(app.view == "discover" && app.section_index() == 2, "R1 from Search goes to Discover");
+    send(D::none, A::page_prev);
+    check(app.view == "search" && app.search_query == "Interstellar", "L1 from Discover returns to Search");
+    app.search_query.clear();
 
     std::fprintf(stderr, "UI checks: Downloads list and boundaries\n");
     check(load_preview_fixture(app, "downloads", argv[2]), "load mixed offline/active/paused download fixture");
@@ -361,12 +409,26 @@ int main(int argc, char** argv) {
     const int opacity = app.settings().sub_background_opacity;
     send(D::right);
     check(app.settings().sub_background_opacity == std::min(100, opacity + 5), "subtitle opacity slider reaches live shared appearance model");
-    app.s_sel = setting("shoulder_seek_seconds");
+    app.s_sel = setting("seeking");
+    send(D::down);
+    check(app.s_sel == setting("stream_cache_mode"), "collapsed Seeking skips its child settings");
+    app.s_sel = setting("seeking");
+    send(D::none, A::confirm);
+    send(D::down);
+    check(app.s_sel == setting("seek_seconds"), "expanded Seeking exposes its directional interval");
+    send(D::down);
+    check(app.s_sel == setting("shoulder_seek_seconds"), "expanded Seeking exposes its shoulder interval");
     const int directional_step = app.settings().seek_seconds;
     const int shoulder_step = app.settings().shoulder_seek_seconds;
     send(D::right);
     check(app.settings().shoulder_seek_seconds == std::min(300, shoulder_step + 5) &&
           app.settings().seek_seconds == directional_step, "shoulder seek slider is independent of directional seek");
+    send(D::down);
+    check(app.s_sel == setting("max_stick_seek_multiplier"), "expanded Seeking exposes its acceleration limit");
+    send(D::none, A::confirm);
+    check(app.dd_visible && app.dd_options.size() == 6 && app.dd_options.back().label == "32×",
+          "seek multiplier picker includes 32×");
+    send(D::none, A::back);
     app.s_sel = setting("subtitle_color");
     send(D::none, A::confirm);
     app.dd_sel = 1;
@@ -397,6 +459,8 @@ int main(int argc, char** argv) {
     app.dd_sel = 2;
     send(D::none, A::confirm);
     check(!app.dd_visible && app.settings().date_format == "numeric", "date format commits numeric ordering through the real form");
+    send(D::none, A::back);
+    check(app.view == "home", "Back from Settings returns to Home");
 
     std::fprintf(stderr, "UI checks: playback bar and audio/subtitle shoulders\n");
     check(load_preview_fixture(app, "player", argv[2]), "load player control fixture");
@@ -404,10 +468,46 @@ int main(int argc, char** argv) {
     check(ui.wants_glass(), "visible playback bar requests blurred video background");
     send(D::up);
     check(!app.menu_visible, "Up never opens the audio/subtitle menu");
+    const bool player_series = app.d_series;
+    app.d_series = true;
+    send(D::down);
+    check(!app.dd_visible && !app.menu_visible, "Down focuses the transport without skipping");
+    send(D::right);
+    send(D::none, A::confirm);
+    check(app.dd_visible, "Remote Select on Next episode opens confirmation");
+    send(D::none, A::back);
+    send(D::right);
+    send(D::none, A::confirm);
+    check(app.menu_visible, "Remote Select opens playback settings from the transport");
+    app.m_audio_sel = 0;
+    const int initial_tab = app.m_col;
+    send(D::up);
+    for (int tab = initial_tab; tab != 3; tab = (tab + 3) % 4) send(D::left);
+    check(app.m_col == 3, "Remote can reach the Video tab from the settings tab bar");
+    send(D::down);
+    send(D::none, A::back);
+    send(D::up);
+    app.d_series = player_series;
     app.menu_visible = true;
     app.m_col = 0;
     send(D::none, A::page_next);
     check(app.m_col == 1 && app.menu_visible, "R1 selects subtitles without leaving the player menu");
+    const int subtitle_tab_delay = app.settings().subtitle_offset_ms;
+    send(D::right);
+    check(app.m_col == 1 && app.settings().subtitle_offset_ms == subtitle_tab_delay + 250,
+          "Subtitle delay is focused when entering the tab");
+    send(D::left);
+    app.m_sub_sel = 0;
+    send(D::down);
+    check(app.m_sub_sel == 0, "Down from delay enters the subtitle list at its current selection");
+    send(D::up);
+    send(D::right);
+    check(app.m_col == 1 && app.settings().subtitle_offset_ms == subtitle_tab_delay + 250,
+          "Up from the first subtitle returns to delay");
+    send(D::left);
+    send(D::none, A::jump_next);
+    check(app.settings().subtitle_offset_ms == subtitle_tab_delay + 250, "R2 adjusts timing in Subtitles");
+    send(D::none, A::jump_prev);
     send(D::none, A::page_next);
     check(app.m_col == 2 && app.menu_visible, "R1 cycles to Style tab (m_col == 2)");
     send(D::right);
@@ -434,13 +534,26 @@ int main(int argc, char** argv) {
     check(app.m_col == 2 && app.settings().sub_background_opacity == base_bg, "Left on Background opacity restores value");
     send(D::none, A::page_next);
     check(app.m_col == 3 && app.menu_visible, "R1 cycles to Video tab (m_col == 3)");
-    send(D::right);
-    check(app.m_col == 3 && app.settings().video_upscaler == "lanczos", "Right in Video tab selects Lanczos-2 upscaler");
-    send(D::right);
-    check(app.m_col == 3 && app.settings().video_upscaler == "fsr1", "Right in Video tab cycles to FSR 1.0");
-    send(D::left);
-    send(D::left);
-    check(app.m_col == 3 && app.settings().video_upscaler == "off", "Left in Video tab restores Off upscaler");
+    send(D::none, A::jump_next);
+    check(app.settings().subtitle_offset_ms == subtitle_tab_delay, "R2 leaves subtitle timing unchanged in Video");
+    send(D::none, A::confirm); // edit current stack
+    check(app.dd_visible, "Video opens the shared layer editor");
+    send(D::none, A::confirm); // add layer
+    send(D::none, A::confirm); // General purpose
+    send(D::none, A::confirm); // Lanczos
+    check(app.settings().video_upscaler == "lanczos", "Layer picker saves Lanczos");
+    send(D::down);
+    send(D::none, A::confirm); // add another layer
+    send(D::down);
+    send(D::down);
+    send(D::none, A::confirm); // Anime
+    check(app.dd_options.size() == 7 && app.dd_options[0].description.find("input resolution") != std::string::npos &&
+          app.dd_options[0].detail.find("Moderate") != std::string::npos &&
+          app.dd_options.back().detail.find("Heavy") != std::string::npos,
+          "Anime filter choices expose what Restore does and distinguish GPU cost");
+    send(D::none, A::confirm); // Restore
+    check(app.settings().video_upscaler == "lanczos,a4k_restore", "Layer picker appends in order");
+    send(D::none, A::back);
     send(D::down);
     send(D::right);
     check(app.m_col == 3 && app.settings().video_sharpening == 10, "Right on Sharpening (CAS) increases by 10%");
@@ -448,16 +561,32 @@ int main(int argc, char** argv) {
     check(app.m_col == 3 && app.settings().video_sharpening == 0, "Left on Sharpening (CAS) restores 0%");
     send(D::down);
     send(D::right);
-    check(app.m_col == 3 && app.w_video_compare == "off", "Right on Split compare selects Original");
+    check(app.w_video_compare && app.w_video_left == "off" && app.w_video_right == "lanczos,a4k_restore",
+          "Comparison starts with independent left and right stacks");
+    send(D::down);
+    send(D::none, A::confirm); // left editor
+    send(D::none, A::confirm); // add layer
+    send(D::none, A::confirm); // General purpose
+    send(D::none, A::confirm); // Lanczos
+    check(app.w_video_left == "lanczos" && app.settings().video_upscaler == "lanczos,a4k_restore",
+          "Editing the left comparison leaves the current stack alone");
+    send(D::none, A::back);
+    send(D::down);
     send(D::down);
     send(D::right);
     check(app.m_col == 3 && app.w_video_split_pct == 55, "Right on Split position increases to 55%");
     send(D::left);
     check(app.m_col == 3 && app.w_video_split_pct == 50, "Left on Split position restores 50%");
+    send(D::down);
+    send(D::none, A::confirm);
+    check(app.settings().video_upscaler == "lanczos" && app.w_video_right == "lanczos,a4k_restore",
+          "Save left copies just the left stack to the current setting");
+    send(D::up);
+    send(D::up);
+    send(D::up);
     send(D::up);
     send(D::left);
-    check(app.m_col == 3 && app.w_video_compare == "none", "Left on Split compare restores Off");
-    send(D::down);
+    check(!app.w_video_compare, "Left on Split compare turns comparison off");
     send(D::down);
     send(D::right);
     check(app.m_col == 3 && app.settings().video_deband == "low", "Right on Debanding selects Low");
@@ -473,6 +602,17 @@ int main(int argc, char** argv) {
     check(app.m_col == 3 && app.settings().video_brightness == 5, "Right on Brightness increases by 5");
     send(D::left);
     check(app.m_col == 3 && app.settings().video_brightness == 0, "Left on Brightness restores 0");
+    for (int i = 0; i < 4; ++i) send(D::down);
+    const int base_audio_delay = app.settings().audio_delay_ms;
+    send(D::right);
+    check(app.m_col == 3 && app.settings().audio_delay_ms == base_audio_delay + 50, "Right on Audio delay adds 50 ms live without switching tabs");
+    send(D::left);
+    send(D::left);
+    check(app.m_col == 3 && app.settings().audio_delay_ms == base_audio_delay - 50, "Left on Audio delay subtracts 50 ms");
+    send(D::right);
+    check(app.settings().audio_delay_ms == base_audio_delay && app.audio_delay_us() == int64_t(base_audio_delay) * 1000,
+          "Audio delay returns to base and reaches the player in microseconds");
+    check(app.settings().subtitle_offset_ms == base_delay_ms, "Audio delay never touches subtitle delay");
     send(D::none, A::page_next);
     check(app.m_col == 0 && app.menu_visible, "R1 wraps from Video tab back to Audio");
     send(D::none, A::page_prev);
@@ -489,6 +629,15 @@ int main(int argc, char** argv) {
     app.info_visible = true;
     send(D::none, A::back);
     check(app.watching() && !app.info_visible, "Circle on a visible bar hides controls without exiting playback");
+    app.w_oled_dimmed = true;
+    ui.snap(app);
+    send(D::none, A::confirm);
+    check(!app.w_oled_dimmed && app.watching() && app.w_paused && !app.info_visible,
+          "the wake press on a dimmed OLED screen is consumed and does not unpause or reveal controls");
+    app.set_video_setting("sleep_timer", 2);
+    check(app.w_sleep_timer_mode == 2 && !app.w_sleep_status.empty(), "in-player sleep timer choice arms a 30 minute timer");
+    app.set_video_setting("sleep_timer", 0);
+    check(app.w_sleep_timer_mode == 0 && app.w_sleep_status.empty(), "sleep timer Off clears its badge");
     ui.snap(app);
     check(!ui.wants_glass(), "explicit hidden controls stay hidden while paused");
     app.w_buffering = true;
@@ -502,6 +651,22 @@ int main(int argc, char** argv) {
     send(D::none, A::back);
     send(D::none, A::back);
     check(!app.watching(), "Circle exits only after the playback bar is already hidden");
+    app.watching_ = false;
+    app.watching_ = true;
+    app.info_visible = false;
+    app.w_duration = "24:00";
+    app.w_chapters = {{0, 90, "OP"}, {90, 1440, "Episode"}};
+    app.w_skip_label = "Skip Intro";
+    app.w_skip_target = 90;
+    ui.snap(app);
+    check(ui.wants_glass(), "active skip prompt requests glass even when transport bar is hidden");
+    app.menu_visible = true;
+    ui.snap(app);
+    check(ui.wants_glass(), "the track menu requests glass over playback");
+    app.menu_visible = false;
+    app.w_skip_label.clear();
+    app.w_skip_target = -1;
+    app.w_chapters.clear();
     app.watching_ = false;
     check(load_preview_fixture(app, "buffering", argv[2]), "load card-free playback buffering fixture");
     ui.snap(app);
@@ -556,21 +721,12 @@ int main(int argc, char** argv) {
     check(!ui.wants_glass() && app.d_streams.front().desc == raw_description,
           "provider information closes and retains raw add-on metadata");
 
-    std::fprintf(stderr, "UI checks: detail library button\n");
-    check(load_preview_fixture(app, "streams", argv[2]), "load streams fixture for detail library");
-    check(!app.d_library_focus, "streams fixture starts without detail library focus");
-    send(D::up);
-    check(app.d_library_focus && app.d_zone == "streams", "Up from first stream focuses detail library button");
-    send(D::none, A::north);
-    check(!ui.wants_glass() && app.d_library_focus, "Triangle does not open source_info while detail library is focused");
-    send(D::down);
-    check(!app.d_library_focus && app.d_zone == "streams", "Down returns focus from detail library to streams");
-    check(load_preview_fixture(app, "episodes", argv[2]), "load episodes fixture for detail library");
-    check(app.d_zone == "episodes" && !app.d_library_focus, "episodes fixture starts in episodes without library focus");
-    send(D::up);
-    check(app.d_library_focus, "Up from episodes focuses detail library button");
-    send(D::none, A::back);
-    check(!app.d_library_focus && app.view == "detail", "Circle exits detail library focus without leaving detail");
+    std::fprintf(stderr, "UI checks: detail Library shortcut\n");
+    check(load_preview_fixture(app, "streams", argv[2]), "load streams fixture for the Library shortcut");
+    const int stream_before = app.d_stream_sel;
+    send(D::none, A::west);
+    check(app.view == "detail" && app.d_zone == "streams" && app.d_stream_sel == stream_before,
+          "Square leaves the source selection in place");
 
     const std::string old_view = app.view;
     check(!load_preview_fixture(app, "unknown", argv[2]) && app.view == old_view,

@@ -29,6 +29,7 @@
 #define HAVE_MMAP 0
 #define HAVE_MORECORE 0
 #define USE_LOCKS 1
+#define MALLOC_INSPECT_ALL 1
 // The PS5 target assumes every allocation is 32-byte aligned
 // (__STDCPP_DEFAULT_NEW_ALIGNMENT__ is 32): the compiler stores 32 bytes at
 // once (vmovaps ymm) into fresh blocks, which faulted on dlmalloc's default 16.
@@ -128,12 +129,40 @@ static void* allocate(size_t size) {
 	return ready ? mspace_malloc(g_heap, size) : __real_malloc(size);
 }
 
+struct free_space {
+	size_t total, largest;
+};
+
+static void inspect_free_space(void* start, void* end, size_t used, void* opaque) {
+	if (used) return;
+	struct free_space* space = opaque;
+	const size_t bytes = (uintptr_t)end - (uintptr_t)start;
+	space->total += bytes;
+	if (bytes > space->largest) space->largest = bytes;
+}
+
 static void* record_allocation(void* result, unsigned operation, size_t size,
                                size_t alignment, uintptr_t caller) {
+	static int recorded_failure;
+	static int recorded_large_failure;
 	if (!result && size) {
 		const int saved_errno = errno;
 		/* The allocator has returned and released its lock before this call. */
 		stremio_diagnostics_allocation_failure(operation, size, alignment, caller);
+		const int first_failure = !__atomic_exchange_n(&recorded_failure, 1, __ATOMIC_RELAXED);
+		const int first_large_failure = size >= STREMIO_DIRECT_MIN_BYTES &&
+		    !__atomic_exchange_n(&recorded_large_failure, 1, __ATOMIC_RELAXED);
+		if (g_heap && (first_failure || first_large_failure)) {
+			struct free_space space = {0, 0};
+			mspace_inspect_all(g_heap, inspect_free_space, &space);
+			int64_t offset = 0;
+			size_t direct_extent = 0;
+			const int64_t total_direct = sceKernelGetDirectMemorySize();
+			if (total_direct > 0 &&
+			    sceKernelAvailableDirectMemorySize(0, total_direct, 0x4000, &offset, &direct_extent) != 0)
+				direct_extent = 0;
+			stremio_diagnostics_allocation_space(size, space.total, space.largest, direct_extent);
+		}
 		errno = saved_errno;
 	}
 	return result;
@@ -266,17 +295,19 @@ __attribute__((noinline)) void stremio_heap_snapshot(unsigned checkpoint) {
 	static size_t observed_peak;
 	const uintptr_t caller = ALLOCATION_CALLER;
 	const int saved_errno = errno;
-	/* Only the main thread requests checkpoints. Never called by an allocator
-	 * wrapper or signal handler; mallinfo may take the allocator's lock. */
+	/* Call outside allocator wrappers and signal handlers: mallinfo locks. */
 	size_t used = 0, available = 0;
 	if (g_heap) {
 		const struct mallinfo usage = mspace_mallinfo(g_heap);
 		used = usage.uordblks;
 		available = usage.fordblks;
 	}
-	if (used > observed_peak) observed_peak = used;
+	size_t peak = __atomic_load_n(&observed_peak, __ATOMIC_RELAXED);
+	while (used > peak &&
+	       !__atomic_compare_exchange_n(&observed_peak, &peak, used, 1,
+	                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 	stremio_diagnostics_heap_snapshot(checkpoint, (size_t)(g_hi - g_lo), used,
-	                                 available, observed_peak, caller);
+	                                 available, used > peak ? used : peak, caller);
 	errno = saved_errno;
 }
 

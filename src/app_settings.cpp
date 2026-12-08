@@ -263,6 +263,7 @@ void App::sign_out() {
 void App::open_input(const std::string& title, const std::string& value, const std::string& hint,
                      std::function<void(const std::string&)> done) {
     input_title = title;
+    input_requests_system_keyboard = false;
     input_hint = hint;
     input_value = value;
     input_done_ = std::move(done);

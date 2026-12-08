@@ -84,6 +84,8 @@ int main() {
         auto frame = solid(Layout::Nv12,true,0,723,512,512,64,36);
         frame.colors = YuvColors::Hdr10;
         hdr_out::init(64,36);
+        check(hdr_out::ensure_target(3840,2160) && hdr_out::g.ui_w == 1920 && hdr_out::g.ui_h == 1080,
+              "4K scan-out keeps the interface texture at 1080p");
         check(hdr_out::prepare(true), "HDR resources prepare on an HDR display");
         check(switch_calls == 0 && !hdr_out::scanout_hdr(), "preparation never changes scanout before the video is ready");
         video.set_hdr_output(true);

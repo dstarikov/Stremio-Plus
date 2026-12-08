@@ -10,6 +10,7 @@
 #include "download_text.h"
 #include "http.h"
 #include "stream_presentation.h"
+#include "watched_bitfield.h"
 #include "torrent/engine.h"
 #include "torrent/torrent_stream.h"
 
@@ -135,6 +136,83 @@ void App::toggle_watched(const std::string& video_id) {
 		show_toast("Marked as watched");
 	}
 	save_progress();
+	if (d_item_.id.size()) sync_watched_to_library(d_item_.id);
+}
+
+// Stremio's canonical episode order: numbered seasons, specials, then
+// unseasoned videos; episodes by number inside each group.
+std::vector<std::string> App::detail_canonical_video_ids(const std::string& media_id) const {
+	std::vector<std::string> ids;
+	if (media_id.empty() || d_item_.id != media_id || !episodic_meta(d_meta_, d_item_.type)) return ids;
+	// The account bitmap uses Stremio's metadata order, including specials
+	// before numbered seasons. The Details carousel has its own order.
+	std::vector<const Video*> videos;
+	std::set<std::string> seen;
+	for (const auto& video : d_meta_.videos)
+		if (!video.id.empty() && seen.insert(video.id).second) videos.push_back(&video);
+	std::stable_sort(videos.begin(), videos.end(), [](const Video* a, const Video* b) {
+		const int season_a = episode_season(*a), season_b = episode_season(*b);
+		if (season_a != season_b) return season_a < season_b;
+		if (season_a >= 0 && a->episode != b->episode) return a->episode < b->episode;
+		return iso8601_to_ms(a->released) < iso8601_to_ms(b->released);
+	});
+	for (const auto* video : videos) ids.push_back(video->id);
+	return ids;
+}
+
+// Merge watched flags written by other Stremio devices into the local set.
+void App::hydrate_watched_from_library() {
+	if (!signed_in() || d_item_.id.empty()) return;
+	const auto it = library_.find(d_item_.id);
+	if (it == library_.end()) return;
+	const json& state = jobj(it->second, "state");
+	if (!state.is_object()) return;
+	const auto ids = detail_canonical_video_ids(d_item_.id);
+	if (!ids.empty()) {
+		if (state.contains("watched") && state["watched"].is_string())
+			for (const auto& id : watched_bitfield::decode(state["watched"].get<std::string>(), ids)) watched_.insert(id);
+	} else if (jnum(state, "flaggedWatched") > 0) {
+		watched_.insert(d_item_.id);
+	}
+}
+
+// Writes state.watched for a loaded series into `state`. False when the
+// series' videos are unknown (nothing is changed then).
+bool App::encode_watched_state(json& state, const std::string& media_id) const {
+	const auto ids = detail_canonical_video_ids(media_id);
+	if (ids.empty()) return false;
+	const auto anchor = std::find_if(ids.rbegin(), ids.rend(),
+		[this](const auto& id) { return watched_.count(id) != 0; });
+	state["watched"] = watched_bitfield::encode(ids, watched_, anchor == ids.rend() ? ids.front() : *anchor);
+	return true;
+}
+
+void App::sync_watched_to_library(const std::string& media_id) {
+	if (!signed_in() || media_id.empty()) return;
+	json probe = json::object();
+	if (!encode_watched_state(probe, media_id)) return;
+	const std::string now = iso8601_now();
+	json item;
+	const auto it = library_.find(media_id);
+	if (it != library_.end()) {
+		item = it->second;
+	} else {
+		item = json{{"_id", media_id}, {"name", d_item_.name}, {"type", d_item_.type},
+		            {"poster", d_item_.poster}, {"posterShape", "poster"}, {"removed", true},
+		            {"temp", false}, {"_ctime", now}, {"state", json::object()},
+		            {"behaviorHints", {{"defaultVideoId", nullptr}, {"featuredVideoId", nullptr},
+		                               {"hasScheduledVideos", false}}}};
+	}
+	json& state = item["state"];
+	if (!state.is_object()) state = json::object();
+	for (const char* field : {"timeWatched", "timeOffset", "overallTimeWatched", "timesWatched", "flaggedWatched", "duration"})
+		if (!state.contains(field)) state[field] = 0;
+	if (!state.contains("lastWatched")) state["lastWatched"] = nullptr;
+	if (!state.contains("video_id")) state["video_id"] = nullptr;
+	if (!state.contains("noNotif")) state["noNotif"] = false;
+	state["watched"] = probe["watched"];
+	item["_mtime"] = now;
+	queue_library_change(item);
 }
 
 // ---------------------------------------------------------------------------
@@ -168,7 +246,6 @@ void App::detail_open(const Item& it) {
 	art(it.logo, ArtKind::LaunchLogo);
 	d_series = it.type == "series" || it.type == "anime";
 	d_in_library = in_library(it.id);
-	d_library_focus = false;
 	d_zone = d_series ? "episodes" : "streams";
 	d_episodes.clear();
 	d_season_videos_.clear();
@@ -220,7 +297,6 @@ void App::detail_open(const Item& it) {
 		} else {
 			d_series = false;
 			d_zone = "streams";
-		d_library_focus = false;
 			detail_load_streams(it.video_id.empty() ? it.id : it.video_id);
 		}
 		dirty_all();
@@ -349,6 +425,7 @@ void App::detail_apply_meta() {
 	// programme IDs remain separate from the live channel's playback identity.
 	if (episodic_meta(m, d_item_.type)) {
 		d_series = true;
+		hydrate_watched_from_library();
 		d_seasons_.clear();
 		d_seasons.clear();
 		for (auto& v : m.videos) {
@@ -375,7 +452,6 @@ void App::detail_apply_meta() {
 					if (d_seasons_[i] == episode_season(v)) season_idx = int(i);
 			}
 		d_zone = "episodes";
-		d_library_focus = false;
 		detail_set_season(season_idx);
 		if (!resume_vid.empty())
 			for (size_t i = 0; i < d_season_videos_.size(); i++)
@@ -387,7 +463,7 @@ void App::detail_apply_meta() {
 		d_series = false;
 		d_seasons.clear();
 		d_zone = "streams";
-		d_library_focus = false;
+		hydrate_watched_from_library();
 		std::string vid = m.default_video_id;
 		if (m.is_live || m.has_scheduled_videos) vid = m.id;  // programme IDs are not channel stream IDs
 		if (vid.empty()) vid = m.videos.size() == 1 ? m.videos[0].id : m.id;
@@ -625,10 +701,10 @@ void App::detail_load_streams(const std::string& video_id) {
 		    [this, gen, account_gen, name, source_idx](Res& r) {
 			    if (gen != d_gen_ || account_gen != account_generation_ || view != "detail" ||
 			        source_idx >= d_stream_buckets_.size() || source_idx >= d_source_answered_.size()) return;
-			    // Preserve selected bucket/row, not media URL or display name:
-			    // configured installations may need different request headers.
+			    // Row zero follows the highest-ranked arrival. Preserve a
+			    // lower selection by installation and row when the user browses.
 			    size_t selected_bucket = d_stream_buckets_.size(), selected_offset = 0;
-			    if (!d_pick_res && d_stream_sel >= 0 && d_stream_sel < int(d_view_.size()) && d_view_[d_stream_sel] >= 0) {
+			    if (!d_pick_res && d_stream_sel > 0 && d_stream_sel < int(d_view_.size()) && d_view_[d_stream_sel] >= 0) {
 				    size_t index = size_t(d_view_[d_stream_sel]);
 				    for (size_t bucket = 0; bucket < d_stream_buckets_.size(); bucket++) {
 					    if (index < d_stream_buckets_[bucket].size()) {
@@ -747,6 +823,7 @@ void App::detail_refresh_streams() {
 			u.desc = st.description.empty() ? st.filename : st.description;
 			const auto presentation = stream_presentation(st);
 			u.languages = presentation.languages;
+			u.release_tags = presentation.release_tags;
 			u.seeders = presentation.seeders;
 			u.type = presentation.type;
 			u.quality = presentation.quality;
@@ -859,7 +936,6 @@ void App::detail_close() {
 	if (d_meta_cancel_) d_meta_cancel_->store(true);
 	d_meta_pending_ = false;
 	d_pending_video_id_.clear();
-	d_library_focus = false;
 	view = return_view_;
 	zone = return_zone_;
 	if (view == "home") refresh_home_cards();
@@ -873,19 +949,12 @@ void App::detail_button(Btn b) {
 	autoplay_pending_ = false;  // any button cancels playing the next episode
 	// Old saved/UI fixtures can still name the removed season-focus stage.
 	if (d_zone == "seasons") d_zone = "episodes";
-	if (d_library_focus) {
-		switch (b) {
-		case Btn::Cross: detail_toggle_library(); break;
-		case Btn::Down:
-		case Btn::Circle: d_library_focus = false; break;
-		default: break;
-		}
-		dirty_all();
+	if (b == Btn::Square && !d_pick_res) {
+		detail_toggle_library();
 		return;
 	}
 	if (d_zone == "episodes") {
 		switch (b) {
-		case Btn::Up: d_library_focus = true; break;
 		case Btn::L1:
 		case Btn::R1:
 			if (!d_seasons_.empty()) {
@@ -906,7 +975,6 @@ void App::detail_button(Btn b) {
 		case Btn::Cross:
 			if (d_episode_sel >= 0 && d_episode_sel < int(d_season_videos_.size())) {
 				d_zone = "streams";
-		d_library_focus = false;
 				detail_load_streams(d_season_videos_[d_episode_sel]->id);
 			}
 			break;
@@ -929,14 +997,13 @@ void App::detail_button(Btn b) {
 	case Btn::L1: detail_select_source(d_source_sel - 1); break;
 	case Btn::R1: detail_select_source(d_source_sel + 1); break;
 	case Btn::Up:
-		if (!d_pick_res && (d_stream_sel == 0 || d_streams.empty())) d_library_focus = true;
-		else if (d_stream_sel > 0) d_stream_sel--;
+		if (d_stream_sel > 0) d_stream_sel--;
 		break;
 	case Btn::Down:
 		if (d_stream_sel + 1 < int(d_streams.size())) d_stream_sel++;
 		break;
 	case Btn::Cross:
-	case Btn::Square:
+	case Btn::R3:
 		if (d_pick_res) {
 			if (b == Btn::Cross && d_stream_sel >= 0 && d_stream_sel < int(d_res_keys_.size())) {
 				d_res_ = d_res_keys_[d_stream_sel];
@@ -948,7 +1015,7 @@ void App::detail_button(Btn b) {
 		} else if (d_stream_sel >= 0 && d_stream_sel < int(d_view_.size())) {
 			const auto index = d_view_[d_stream_sel];
 			if (index >= 0 && index < int(d_stream_list_.size())) {
-				if (b == Btn::Square) download_selected_stream(d_stream_list_[index]);
+				if (b == Btn::R3) download_selected_stream(d_stream_list_[index]);
 				else play_stream(d_stream_list_[index], false);
 			}
 		}
@@ -971,7 +1038,6 @@ void App::detail_button(Btn b) {
 			if (d_stream_cancel_) d_stream_cancel_->store(true);
 			d_pending_video_id_.clear();
 			d_zone = "episodes";
-		d_library_focus = false;
 		} else {
 			detail_close();
 			return;

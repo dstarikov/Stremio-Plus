@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -26,8 +27,14 @@ struct AVDictionary;
 // The idea and sizes come from Nuvio PS5's evo_parallel_io.c.
 class NetStream {
 public:
+	struct ReconnectState {
+		std::atomic<unsigned> failures{0};
+		std::atomic<int64_t> retry_at_ms{0};
+		unsigned seconds_remaining() const;
+	};
+
 	NetStream(const std::string& url, const std::vector<std::string>& headers, const std::atomic<bool>* abort,
-	          bool parallel = false);
+	          int connections = 1, ReconnectState* reconnect = nullptr);
 	~NetStream();
 
 	// Starts downloading and waits for the response headers. False on error
@@ -56,10 +63,12 @@ public:
 	// Where big streams keep their read-ahead when Storage mode is selected.
 	static void set_cache_dir(const std::string& dir);
 	static void set_cache_mode(CacheMode mode);
+	static void set_single_read_ahead(int mib);
 	static CacheMode cache_mode();
 
 	static AVIOContext* open_avio(const std::string& url, const std::vector<std::string>& headers,
-	                              const std::atomic<bool>* abort, std::string* error, bool parallel = false);
+	                              const std::atomic<bool>* abort, std::string* error, int connections = 1,
+	                              ReconnectState* reconnect = nullptr);
 	static bool is_ours(AVIOContext* pb);
 	static void close_avio(AVIOContext** pb);
 
@@ -80,13 +89,14 @@ private:
 	bool stopped() const;
 
 	// Parallel mode: chunks of the file in a window ahead of the reader.
+	using ChunkBuffer = std::unique_ptr<uint8_t, decltype(&std::free)>;
 	struct Chunk {
 		int64_t index = -1;  // which chunk this slot holds
 		int state = 0;       // 0 empty, 1 downloading, 2 ready
 		int attempts = 0;
 		double retry_at = 0;
 		int64_t len = 0;
-		std::vector<uint8_t> data;  // when the read-ahead is in memory
+		ChunkBuffer data{nullptr, &std::free};
 	};
 	struct CacheFile {
 		int fd = -1;
@@ -98,7 +108,9 @@ private:
 	int read_parallel(std::unique_lock<std::mutex>& lock, uint8_t* buf, int n);
 	void drop_disk_cache(const char* why, int err);
 	void log_speed(int64_t bytes);
-	bool parallel_wanted_ = false, parallel_ = false;
+	int connections_;
+	size_t single_read_ahead_;
+	bool parallel_ = false;
 	int window_ = 64;                      // chunks held in the parallel window
 	std::atomic<int> window_atomic_{64};   // lock-free mirror for curl progress callbacks
 	std::shared_ptr<CacheFile> cache_;     // optional storage cache (slot i at i x kChunk)
@@ -111,6 +123,10 @@ private:
 	int64_t window_base_ = 0;              // first chunk of the window
 	std::atomic<int64_t> window_base_atomic_{0};
 	int64_t reader_chunk_ = 0;             // chunk currently being read (prioritized by workers)
+	double parallel_retry_at_ = 0;
+	unsigned parallel_failures_ = 0;
+	bool parallel_probe_active_ = false;
+	bool reader_only_ = false;
 	int64_t par_bytes_ = 0;
 	double par_started_ = 0;
 
@@ -119,6 +135,8 @@ private:
 	static int on_progress(void* self, int64_t, int64_t, int64_t, int64_t);
 
 	std::string url_;
+	ReconnectState local_reconnect_;
+	ReconnectState* reconnect_;
 	std::vector<std::string> headers_;
 	const std::atomic<bool>* abort_;
 

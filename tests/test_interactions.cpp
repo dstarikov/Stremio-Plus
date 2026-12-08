@@ -1,5 +1,9 @@
 // Real App/Tasks interaction regressions; only network/art boundaries are replaced.
 #include "app.h"
+#include "core/input.hpp"
+#include "home_ui.h"
+#include "ui/feedback.hpp"
+#include "watched_bitfield.h"
 #include <curl/curl.h>
 #include <chrono>
 #include <condition_variable>
@@ -443,6 +447,15 @@ struct AppProtocolTest {
         auto slow = resource_reply("https://sources.test/first/", {{"streams", json::array({stream("Shared result", "first")})}});
         auto fast = resource_reply("https://sources.test/second/", {{"streams", json::array({stream("Shared result", "second"), stream("Next ranked 720p", "second")})}});
         app.detail_open(item);
+        fast->release(); until([&] { return app.d_answered_ == 1; }, "first visible results arrive");
+        expect(app.d_stream_sel == 0 && app.d_streams.size() == 2, "initial focus is on the first available row");
+        slow->release(); idle(app);
+        expect(app.d_stream_sel == 0 && app.d_view_ == std::vector<int>({0, 1, 2}) &&
+               app.d_stream_list_[app.d_view_.front()].request_headers == std::vector<std::string>({"X-Installation: first"}),
+               "later higher-ranked results keep focus on the first row in provider order");
+        slow = resource_reply("https://sources.test/first/", {{"streams", json::array({stream("Shared result", "first")})}});
+        fast = resource_reply("https://sources.test/second/", {{"streams", json::array({stream("Shared result", "second"), stream("Next ranked 720p", "second")})}});
+        app.detail_open(item);
         expect(app.d_sources.empty(), "loading provider manifests do not create empty selectable source tabs");
         fast->release(); until([&] { return app.d_answered_ == 1; }, "second provider replies first");
         expect(app.d_sources.size() == 1 && app.d_sources[0].value == "Same provider" && app.d_streams.size() == 2 &&
@@ -467,6 +480,22 @@ struct AppProtocolTest {
         expect(app.d_pick_res && !app.d_streams.empty(), "optional quality chooser is available via Options");
         app.on_button(Btn::Circle);
         expect(!app.d_pick_res && app.view == "detail", "Circle dismisses quality chooser without leaving selected video");
+        app.detail_select_source(0);
+        HomeUi ui;
+        hui::ui::Feedback feedback;
+        auto input = [&](hui::Direction direction, bool select = false) {
+            hui::InputFrame frame;
+            frame.nav = direction;
+            if (select) frame.pressed = hui::action_bit(hui::Action::confirm);
+            ui.update(app, .016f);
+            ui.handle(app, frame, feedback);
+        };
+        input(hui::Direction::up);
+        input(hui::Direction::right);
+        expect(app.d_source_sel == 0, "arrows highlight a provider without selecting it");
+        input(hui::Direction::none, true);
+        expect(app.d_source_sel == 1 && app.d_stream_sel == 0 && app.d_streams.size() == 1,
+               "Select enters the focused provider at its first source");
     }
     static void usable_sources_only(App& app) {
         idle(app); app.addons_.clear(); app.settings_.server_url.clear();
@@ -519,6 +548,7 @@ struct AppProtocolTest {
                "unsupported-only results explain compatibility separately from network/provider errors");
     }
     static void player(App& app) {
+        app.settings_.ui_language = "en";
         app.watching_ = true; app.launch_visible = false; app.menu_visible = false; app.info_visible = false;
         app.on_button(Btn::Up);
         expect(app.info_visible && !app.menu_visible, "player Up reveals playback controls without opening audio/subtitle menu");
@@ -551,6 +581,67 @@ struct AppProtocolTest {
         app.on_button(Btn::Left);
         expect(app.player_.position() == 120, "directional backward seek remains independent of shoulders");
 
+        {
+            HomeUi ui;
+            hui::ui::Feedback feedback;
+            using hui::Action;
+            using hui::Direction;
+            auto frame = [&](const hui::InputFrame& input) {
+                ui.update(app, .02f);
+                ui.handle(app, input, feedback);
+            };
+            hui::InputFrame shoulder;
+            shoulder.pressed = shoulder.held = hui::action_bit(Action::page_next);
+            frame(shoulder);
+            expect(app.player_.position() == 195, "R1 press seeks once before hold repeat");
+            shoulder.pressed = 0;
+            for (int i = 0; i < 16; ++i) frame(shoulder);
+            expect(app.player_.position() == 270, "holding R1 repeats the configured shoulder seek");
+            frame({});
+            app.player_.seek(120);
+            hui::InputFrame stick;
+            stick.stick_x = 1;
+            stick.nav = Direction::right;
+            stick.nav_from_stick = true;
+            frame(stick);
+            expect(app.player_.position() == 130, "brief stick movement makes one regular seek");
+            auto hold = [&](int frames) {
+                stick.nav_repeat = true;
+                for (int i = 0; i < frames; ++i) {
+                    stick.nav = i % 10 == 0 ? Direction::right : Direction::none;
+                    frame(stick);
+                }
+            };
+            hold(55);
+            app.player_.seek(130);
+            stick.nav = Direction::right;
+            stick.nav_repeat = true;
+            frame(stick);
+            expect(app.player_.position() == 150, "held stick increases the seek distance");
+            stick.nav_from_stick = false;
+            hold(220);
+            app.player_.seek(150);
+            stick.nav = Direction::right;
+            frame(stick);
+            expect(app.player_.position() == 230, "default acceleration tops out at eight steps");
+            app.settings_.max_stick_seek_multiplier = 32;
+            frame(stick);
+            expect(app.player_.position() == 550, "setting allows a thirty-two step seek");
+            app.settings_.max_stick_seek_multiplier = 8;
+            app.player_.seek(120);
+        }
+
+        app.w_skip_label = "Skip Intro";
+        app.w_skip_target = 155;
+        app.on_button(Btn::Triangle);
+        expect(app.player_.position() == 155 && app.w_skip_target < 0 && app.w_skip_label.empty() &&
+               app.toast == "Skipped intro",
+               "Triangle skips active intro segment immediately, clears prompt, and shows toast");
+
+        app.on_button(Btn::Triangle);
+        expect(app.toast == "No audio",
+               "Triangle without an active skip segment falls back to cycling audio tracks");
+
         app.player_.set_paused(true); app.w_paused = true; app.w_buffering = true;
         app.on_button(Btn::Circle);
         expect(!app.info_visible && app.watching_ && app.player_.paused(),
@@ -561,12 +652,67 @@ struct AppProtocolTest {
         app.on_button(Btn::Up); app.on_button(Btn::Circle); app.on_button(Btn::Circle);
         expect(!app.watching_ && !app.menu_visible, "Circle exits playback only after controls are already hidden");
     }
+    static void oled_dimmer_and_sleep_timer(App& app) {
+        app.settings_.ui_language = "en";
+        app.watching_ = true; app.launch_visible = false; app.menu_visible = false; app.info_visible = false;
+        app.player_.set_paused(true); app.w_paused = true;
+        app.settings_.oled_dimmer_minutes = 1;
+        app.w_oled_dimmed = false; app.w_pause_idle_since_ = 0;
+        app.watch_idle_update(1000);
+        app.watch_idle_update(1059);
+        expect(!app.w_oled_dimmed, "OLED dimmer waits for the whole configured idle time");
+        app.watch_idle_update(1060);
+        expect(app.w_oled_dimmed, "OLED dimmer engages after the idle minutes while paused");
+        app.on_button(Btn::Cross);
+        expect(!app.w_oled_dimmed && app.watching_ && app.player_.paused() && app.w_pause_idle_since_ == 0,
+               "Cross wakes the dimmed screen without resuming playback");
+        app.w_oled_dimmed = true;
+        app.on_button(Btn::Circle);
+        expect(!app.w_oled_dimmed && app.watching_, "Circle wakes the dimmed screen without leaving playback");
+        app.w_oled_dimmed = true;
+        app.on_playback_stick(0.0f, 1.0f, true);
+        expect(!app.w_oled_dimmed && app.watching_, "stick input wakes the dimmed screen");
+        app.watch_idle_update(2000); app.watch_idle_update(2061);
+        expect(app.w_oled_dimmed, "dimmer re-arms after a wake");
+        app.w_paused = false;
+        app.watch_idle_update(2062);
+        expect(!app.w_oled_dimmed, "resuming playback clears the dimmer");
+        app.w_paused = true; app.settings_.oled_dimmer_minutes = 0;
+        app.watch_idle_update(3000); app.watch_idle_update(99999);
+        expect(!app.w_oled_dimmed, "dimmer Off never dims");
+        app.settings_.oled_dimmer_minutes = 1; app.w_oled_dimmed = true;
+        app.watch_stop(false);
+        expect(!app.w_oled_dimmed, "stopping playback clears the dimmer");
+
+        app.watching_ = true; app.w_ended_handled_ = false;
+        app.set_sleep_timer_mode(1);
+        expect(app.w_sleep_timer_mode == 1 && app.w_sleep_status.rfind("Sleep ", 0) == 0, "15 minute sleep timer shows its remaining time");
+        const double until = app.w_sleep_timer_until_;
+        app.watch_sleep_update(until - 29);
+        expect(app.toast.find("30 seconds") != std::string::npos && app.watching_, "sleep timer warns 30 seconds before stopping");
+        app.watch_sleep_update(until + 1);
+        expect(!app.watching_ && app.w_sleep_timer_mode == 0 && app.w_sleep_status.empty() &&
+               app.toast == "Playback stopped by sleep timer", "expired sleep timer stops playback and resets");
+
+        app.watching_ = true; app.w_ended_handled_ = false;
+        app.settings_.autoplay_next = true; app.w_item_.type = "series";
+        app.set_sleep_timer_mode(5);
+        expect(app.w_sleep_status == "End of ep", "end-of-episode mode shows its badge");
+        app.watch_finish_episode();
+        expect(!app.watching_ && !app.next_episode_visible && app.toast == "Playback stopped by sleep timer" &&
+               app.w_sleep_timer_mode == 0, "end-of-episode sleep timer suppresses next-episode autoplay and stops");
+    }
     static void continue_watching_persistence(App& app) {
         const Item older = media("movie:older");
         json older_li = library_item(older, 180000);
         older_li["state"]["lastWatched"] = "2025-01-01T00:00:00.000Z";
         app.library_[older.id] = older_li;
         remote[app.settings_.auth_key][older.id] = older_li;
+        const Item future = media("movie:future-clock");
+        json future_li = library_item(future, 180000);
+        future_li["state"]["lastWatched"] = "2099-01-01T00:00:00.000Z";
+        app.library_[future.id] = future_li;
+        remote[app.settings_.auth_key][future.id] = future_li;
 
         // Previously removed from library/Continue Watching (removed: true, temp: false).
         const Item removed_series = media("series:removed", "series");
@@ -660,70 +806,47 @@ struct AppProtocolTest {
         bare.type = "series";
         app.detail_open(bare);
         idle(app);
-        expect(app.view == "detail" && app.d_zone == "episodes" && !app.d_in_library && !app.d_library_focus,
-               "detail_open initializes d_in_library and clears d_library_focus");
+        expect(app.view == "detail" && app.d_zone == "episodes" && !app.d_in_library,
+               "detail_open initializes current library membership");
         app.d_item_.type.clear();
         app.detail_apply_meta();
         expect(app.d_item_.type == "series", "detail_apply_meta backfills empty d_item_.type");
 
-        app.on_button(Btn::Up);
-        expect(app.d_library_focus, "Up from episodes focuses the detail library button");
         const int ep_before = app.d_episode_sel, season_before = app.d_season_sel;
-        app.on_button(Btn::Up); app.on_button(Btn::Left); app.on_button(Btn::Right);
-        app.on_button(Btn::L1); app.on_button(Btn::R1);
-        expect(app.d_library_focus && app.d_episode_sel == ep_before && app.d_season_sel == season_before,
-               "Up/Left/Right/L1/R1 are no-ops while detail library button is focused");
-
         auto add_req = write_reply(true, true);
-        app.on_button(Btn::Cross);
+        app.on_button(Btn::Square);
         idle(app);
-        expect(app.d_in_library && app.in_library("series:detail-lib"),
-               "Cross on focused detail library button adds item to library");
+        expect(app.d_in_library && app.in_library("series:detail-lib") &&
+               app.d_episode_sel == ep_before && app.d_season_sel == season_before,
+               "Square adds the show without changing the episode or season");
         expect(add_req->payload[0]["_id"] == "series:detail-lib" &&
                add_req->payload[0]["type"] == "series" &&
                add_req->payload[0]["poster"] == "https://art.test/detail-lib-meta.jpg" &&
                add_req->payload[0]["removed"] == false && add_req->payload[0]["temp"] == false,
                "detail library add sends enriched metadata payload");
 
-        app.on_button(Btn::Circle);
-        expect(!app.d_library_focus && app.view == "detail",
-               "Circle exits detail library focus without closing detail view");
-        app.on_button(Btn::Up);
-        expect(app.d_library_focus, "Up re-enters detail library focus");
-        app.on_button(Btn::Down);
-        expect(!app.d_library_focus && app.d_zone == "episodes",
-               "Down exits detail library focus back to episodes");
-
         resource_reply("https://sources.test/torrentio/",
                        {{"streams", json::array({stream("Stream 1", "s1"), stream("Stream 2", "s2")})}}, true);
         app.on_button(Btn::Cross);
         idle(app);
-        expect(app.d_zone == "streams" && !app.d_library_focus && app.d_streams.size() == 2,
-               "entering streams clears detail library focus");
+        expect(app.d_zone == "streams" && app.d_streams.size() == 2,
+               "Cross on an episode opens its sources");
         app.on_button(Btn::Down);
-        expect(app.d_stream_sel == 1 && !app.d_library_focus, "Down moves to second stream");
-        app.on_button(Btn::Up);
-        expect(app.d_stream_sel == 0 && !app.d_library_focus, "Up from second stream returns to first stream");
-        app.on_button(Btn::Up);
-        expect(app.d_library_focus && app.d_stream_sel == 0,
-               "Up from first stream focuses detail library button");
-
+        expect(app.d_stream_sel == 1, "Down moves to the second source");
         write_reply(true, true);
-        app.on_button(Btn::Cross);
+        app.on_button(Btn::Square);
         idle(app);
-        expect(!app.d_in_library && !app.in_library("series:detail-lib"),
-               "Cross on focused detail library button in streams removes item from library");
+        expect(!app.d_in_library && !app.in_library("series:detail-lib") &&
+               app.d_zone == "streams" && app.d_stream_sel == 1,
+               "Square removes the show without changing the selected source");
 
         auto fail_add = write_reply(false);
-        app.on_button(Btn::Cross);
-        expect(app.d_in_library, "optimistic detail library add updates d_in_library immediately");
+        app.on_button(Btn::Square);
+        expect(app.d_in_library, "optimistic detail library add updates membership immediately");
         fail_add->release();
         idle(app);
         expect(!app.d_in_library && !app.in_library("series:detail-lib"),
-               "failed detail library write rolls back d_in_library");
-        app.on_button(Btn::Down);
-        expect(!app.d_library_focus && app.d_zone == "streams",
-               "Down exits detail library focus back to streams");
+               "failed detail library write rolls back membership");
 
         app.library_loaded_ = false;
         app.library_.clear();
@@ -735,19 +858,102 @@ struct AppProtocolTest {
         expect(app.d_in_library && app.in_library("series:detail-lib"),
                "late load_library syncs d_in_library in detail view");
 
-        app.d_streams.clear();
-        app.d_pick_res = false;
-        app.on_button(Btn::Up);
-        expect(app.d_library_focus, "Up in empty streams view focuses detail library button");
-        app.on_button(Btn::Down);
-        expect(!app.d_library_focus, "Down in empty streams view exits detail library focus");
+    }
+    static void watched_sync_and_rollover(App& app) {
+        app.library_.clear(); app.watched_.clear(); app.progress_.clear(); app.video_progress_.clear();
+        app.library_pending_changes_.clear(); app.library_original_changes_.clear();
+        app.library_write_inflight_ = false; ++app.library_revision_;
+        for (int i = 0; i < 8; ++i) write_reply(true, true);
+        const Item show = media("series:roll", "series");
+        auto vid = [&](int s, int e) { return show.id + ":" + std::to_string(s) + ":" + std::to_string(e); };
+        Meta m; m.id = show.id; m.type = "series"; m.name = show.name;
+        // Deliberately out of order: the codec must use Stremio's canonical order.
+        for (auto [s, e] : std::vector<std::pair<int, int>>{{1, 2}, {1, 1}, {2, 1}, {2, 2}}) {
+            Video v; v.id = vid(s, e); v.season = s; v.episode = e; v.raw["season"] = s; m.videos.push_back(v);
+        }
+        const std::vector<std::string> ids = {vid(1, 1), vid(1, 2), vid(2, 1), vid(2, 2)};
+        json li = library_item(show, 0);
+        li["state"]["watched"] = watched_bitfield::encode(ids, {vid(1, 1), vid(2, 1)}, ids.back());
+        app.library_[show.id] = li; remote[app.settings_.auth_key][show.id] = li;
+
+        app.d_item_ = show; app.d_meta_ = m; app.d_meta_loaded_ = true; app.view = "detail";
+        app.detail_apply_meta();
+        expect(app.detail_canonical_video_ids(show.id) == ids, "canonical episode order is season/episode sorted");
+        Video special;
+        special.id = vid(0, 1); special.episode = 1; special.raw["season"] = 0;
+        app.d_meta_.videos.push_back(special);
+        const auto ids_with_special = app.detail_canonical_video_ids(show.id);
+        app.d_meta_.videos.pop_back();
+        expect(ids_with_special.size() == ids.size() + 1 && ids_with_special.front() == special.id,
+               "account bitmap places specials before numbered seasons");
+        expect(app.watched_.count(vid(1, 1)) && app.watched_.count(vid(2, 1)) && !app.watched_.count(vid(1, 2)),
+               "state.watched from another device hydrates watched_");
+        expect(app.d_episodes.size() == 2 && app.d_episodes[0].watched && !app.d_episodes[1].watched,
+               "state.watched hydrates d_episodes");
+        app.toggle_watched(vid(1, 2));
+        expect(watched_bitfield::decode(jstr(app.library_[show.id]["state"], "watched"), ids) ==
+               std::set<std::string>({vid(1, 1), vid(1, 2), vid(2, 1)}), "toggle_watched re-encodes state.watched");
+        app.toggle_watched(vid(1, 1));
+        expect(watched_bitfield::decode(jstr(app.library_[show.id]["state"], "watched"), ids) ==
+               std::set<std::string>({vid(1, 2), vid(2, 1)}), "unwatching re-encodes state.watched");
+        idle(app);
+
+        // Movies flagged watched elsewhere hydrate as watched.
+        const Item film = media("movie:flagged");
+        json film_li = library_item(film, 0); film_li["state"]["flaggedWatched"] = 1;
+        app.library_[film.id] = film_li;
+        app.d_item_ = film; app.d_meta_ = Meta(); app.d_season_videos_.clear(); app.d_episodes.clear();
+        app.hydrate_watched_from_library();
+        expect(app.watched_.count(film.id) == 1, "flaggedWatched movie shows as watched");
+
+        // Finishing an episode rolls Continue Watching over to the next one.
+        auto finish = [&](const Item& item, const std::string& video) {
+            app.w_offline_ = false; app.w_item_ = item; app.w_video_id_ = video;
+            app.watching_ = true; app.w_started_ = true; app.w_ended_handled_ = false; app.w_last_saved_pos_ = 0;
+            app.w_observed_position_ = 1700; app.w_observed_duration_ = 1800;
+            app.watch_stop(false);
+            idle(app);
+        };
+        app.watched_.clear();
+        li = app.library_[show.id]; li["state"]["timeOffset"] = 0; li["state"]["watched"] = nullptr;
+        app.library_[show.id] = li; remote[app.settings_.auth_key][show.id] = li;
+        app.d_item_ = show; app.d_meta_ = m; app.d_meta_loaded_ = true; app.view = "detail";
+        app.detail_apply_meta();
+        finish(show, vid(1, 1));
+        auto cw = app.continue_watching();
+        expect(!cw.empty() && cw[0].id == show.id && cw[0].video_id == vid(1, 2) && cw[0].offset == 1,
+               "finishing S01E01 rolls Continue Watching to S01E02 at index 0");
+        expect(watched_bitfield::decode(jstr(app.library_[show.id]["state"], "watched"), ids) ==
+               std::set<std::string>({vid(1, 1)}), "finishing an episode syncs state.watched");
+        App restarted;
+        restarted.data_dir_ = app.data_dir_; restarted.settings_.auth_key = app.settings_.auth_key;
+        restarted.load_progress(); restarted.load_library(); idle(restarted);
+        auto cw_restarted = restarted.continue_watching();
+        expect(!cw_restarted.empty() && cw_restarted[0].id == show.id && cw_restarted[0].video_id == vid(1, 2),
+               "next-episode rollover persists after restart");
+
+        // The final episode leaves Continue Watching.
+        finish(show, vid(2, 2));
+        bool present = false;
+        for (const auto& item : app.continue_watching()) present = present || item.id == show.id;
+        expect(!present, "finishing the final episode clears Continue Watching");
+
+        // A movie leaves Continue Watching as well.
+        app.d_season_videos_.clear(); app.d_episodes.clear(); app.d_series = false; app.d_meta_ = Meta();
+        const Item movie = media("movie:done");
+        app.d_item_ = movie;
+        finish(movie, movie.id);
+        present = false;
+        for (const auto& item : app.continue_watching()) present = present || item.id == movie.id;
+        expect(!present && jnum(app.library_[movie.id]["state"], "timeOffset") == 0,
+               "finishing a movie clears Continue Watching");
     }
     static void run(const std::string& directory) {
         App app; prepare(app, directory);
         try {
             initial_library_load(app); cover_routes(app); progress_separation(app); failures_and_accounts(app);
-            series(app); complete_series_metadata(app); provider_sources(app); usable_sources_only(app); player(app);
-            continue_watching_persistence(app); detail_library(app); idle(app);
+            series(app); complete_series_metadata(app); provider_sources(app); usable_sources_only(app); player(app); oled_dimmer_and_sleep_timer(app);
+            continue_watching_persistence(app); detail_library(app); watched_sync_and_rollover(app); idle(app);
             expect(unexpected_http == 0, "all interaction regressions performed zero real HTTP requests");
         } catch (...) {
             for (auto& value : all_replies) value->release();

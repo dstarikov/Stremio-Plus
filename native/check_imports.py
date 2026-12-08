@@ -21,7 +21,7 @@ LOADED = {
     "libSceSystemService", "libSceUserService", "libSceCommonDialog", "libSceSysUtil",
     # Loaded by the app itself before first use (native/ps5_modules.c,
     # src/hwdec_ps5.cpp).
-    "libSceImeDialog", "libSceVideodec2",
+    "libSceImeDialog", "libSceKeyboard", "libSceVideodec2",
 }
 
 NM = "llvm-nm-18"

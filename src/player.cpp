@@ -186,6 +186,10 @@ void Player::open(const Options& opts) {
 	wall_base_time_ = now_seconds();
 	wall_running_ = false;
 	duration_ = 0;
+	{
+		std::lock_guard<std::mutex> lock(chapters_m_);
+		chapters_.clear();
+	}
 	fps_ = 0;
 	start_offset_ = 0;
 	{
@@ -327,7 +331,7 @@ void Player::demux_run() {
 		// A torrent from the built-in engine, or HTTP(S) through libcurl.
 		main_pb_ = growing ? GrowingFileStream::open_avio(opts_.growing_download, &abort_, &reposition_io_, &err)
 		                   : torrent ? TorrentStream::open_avio(opts_.url, &abort_, &err)
-		                   : NetStream::open_avio(opts_.url, opts_.headers, &abort_, &err, opts_.parallel);
+		                   : NetStream::open_avio(opts_.url, opts_.headers, &abort_, &err, opts_.http_connections);
 		if (!main_pb_) {
 			avformat_free_context(fmt_);
 			fmt_ = nullptr;
@@ -374,6 +378,21 @@ void Player::demux_run() {
 	}
 	if (fmt_->start_time != AV_NOPTS_VALUE) start_offset_ = double(fmt_->start_time) / AV_TIME_BASE;
 	if (fmt_->duration != AV_NOPTS_VALUE && fmt_->duration > 0) duration_ = double(fmt_->duration) / AV_TIME_BASE;
+	{
+		std::vector<Chapter> found;
+		for (unsigned i = 0; i < fmt_->nb_chapters; i++) {
+			const AVChapter* ch = fmt_->chapters[i];
+			if (!ch) continue;
+			const double tb = av_q2d(ch->time_base);
+			Chapter c;
+			c.start = ch->start != AV_NOPTS_VALUE ? double(ch->start) * tb : 0;
+			c.end = ch->end != AV_NOPTS_VALUE ? double(ch->end) * tb : c.start;
+			if (AVDictionaryEntry* t = av_dict_get(ch->metadata, "title", nullptr, 0)) c.title = t->value;
+			found.push_back(std::move(c));
+		}
+		std::lock_guard<std::mutex> lock(chapters_m_);
+		chapters_ = std::move(found);
+	}
 
 	int vs = av_find_best_stream(fmt_, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
 	int as = -1;
@@ -1251,6 +1270,9 @@ void Player::set_paused(bool p) {
 
 bool Player::video_expected() const { return video_stream_.load() >= 0; }
 
+unsigned Player::seek_retry_attempt() const { return 0; }
+unsigned Player::reconnect_wait_seconds() const { return 0; }
+
 bool Player::buffering(int* percent) const {
 	const bool local = complete_local_input();
 	if (percent) *percent = local ? 100 : buffer_percent_.load();
@@ -1384,6 +1406,8 @@ bool Player::take_frame(VideoFrame& out) {
 		{
 			std::lock_guard<std::mutex> lock(clock_m_);
 			clk = clock_locked();
+			// Delaying the audio means pictures wait for it (video clock leads the heard audio).
+			if (audio_stream_ >= 0 && dev_) clk += double(audio_delay()) / 1e6;
 		}
 		std::lock_guard<std::mutex> lock(fq_m_);
 		int cur = vq_.serial();
@@ -1471,6 +1495,11 @@ std::vector<Player::Track> Player::audio_tracks() const {
 		out.push_back(Track{int(i), track_label(int(i)), lang ? language_to_iso639_2(lang->value) : ""});
 	}
 	return out;
+}
+
+std::vector<Player::Chapter> Player::chapters() const {
+	std::lock_guard<std::mutex> lock(chapters_m_);
+	return chapters_;
 }
 
 std::vector<Player::Track> Player::subtitle_tracks() const {

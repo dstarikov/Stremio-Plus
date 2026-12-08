@@ -48,6 +48,15 @@ void calendar_formats() {
     expect(calendar_date(date, "it", "short", 15).empty(), "invalid month cannot index month tables");
     date.tm_mon = 1; date.tm_wday = -1;
     expect(calendar_date(date, "it", "short", 15).empty(), "invalid weekday cannot index weekday tables");
+    date.tm_min = 5;
+    date.tm_hour = 0;
+    expect(calendar_time(date, false) == "12:05 AM" && calendar_time(date, true) == "00:05", "midnight clock formats");
+    date.tm_hour = 12;
+    expect(calendar_time(date, false) == "12:05 PM", "noon clock format");
+    date.tm_hour = 21;
+    expect(calendar_time(date, false) == "9:05 PM" && calendar_time(date, true) == "21:05", "evening clock formats");
+    expect(iso8601_to_ms("2026-11-29T01:11:03.984Z") == 1795914663984LL,
+        "UTC parser preserves the month and fractional seconds");
 }
 }
 
@@ -287,6 +296,8 @@ struct AppProtocolTest {
         expect(app.settings_.shoulder_seek_seconds == 60 && app.settings_.seek_seconds == 10,
             "default shoulder and directional seek intervals remain distinct");
         app.set_setting_value(row(app, "shoulder_seek_seconds"), 75);
+        app.set_setting_value(row(app, "max_stick_seek_multiplier"), 5);
+        expect(app.settings_.max_stick_seek_multiplier == 32, "32× stick limit is a selectable playback setting");
         expect(app.settings_.shoulder_seek_seconds == 75 && app.settings_.seek_seconds == 10,
             "changing shoulder seek preserves directional seek");
         app.set_setting_value(row(app, "seek_seconds"), 15);
@@ -305,6 +316,9 @@ struct AppProtocolTest {
         app.settings_.audio_langs = "ita, eng, jpn";
         app.settings_.date_components = DateDay | DateMonth;
         app.settings_.date_format = "numeric";
+        app.set_setting_value(row(app, "use_24_hour_clock"), 1);
+        expect(!app.settings_.use_24_hour_clock && (app.clock.ends_with(" AM") || app.clock.ends_with(" PM")),
+            "choosing 12-hour time refreshes the clock immediately");
         app.settings_.controller_ambient_light = false;
         app.offline_ = false; app.save_settings(); app.flush_settings(true);
         json file; expect(load_json(directory + "/settings.json", file), "settings persist as JSON");
@@ -312,6 +326,8 @@ struct AppProtocolTest {
             jstr(file, "subtitle_font") == "mono" && jnum(file, "subtitle_background_opacity") == 25,
             "persisted appearance fields match live selections");
         App restored; prepare(restored, directory); restored.load_settings();
+        expect(!restored.settings_.use_24_hour_clock, "12-hour clock choice persists after restart");
+        expect(restored.settings_.max_stick_seek_multiplier == 32, "stick seek multiplier persists after restart");
         expect(jnum(file, "torrent_speed_profile", -1) == 0 &&
             restored.settings_.torrent_speed_profile == 0,
             "torrent profile restores after restart without resetting a saved Balanced choice");
@@ -408,6 +424,29 @@ struct AppProtocolTest {
         restored.set_video_setting("video_sharpening", std::numeric_limits<float>::quiet_NaN());
         expect(restored.settings_.display_refresh == 2 && restored.settings_.video_sharpening == 60,
                "nonfinite input cannot change HDMI or sharpening preferences");
+        {
+            App ad; prepare(ad, profile); ad.load_settings(); ad.settings_refresh();
+            expect(ad.settings_.audio_delay_ms == 0 && ad.s_rows[row(ad, "audio_delay_ms")].number == 0, "audio delay defaults to 0 ms");
+            ad.set_audio_delay_ms(150);
+            expect(ad.settings_.audio_delay_ms == 150, "audio delay accepts +150 ms");
+            ad.set_audio_delay_ms(9999);
+            expect(ad.settings_.audio_delay_ms == 5000, "audio delay clamps to +5000 ms");
+            ad.set_audio_delay_ms(-9999);
+            expect(ad.settings_.audio_delay_ms == -5000, "audio delay clamps to -5000 ms");
+            ad.set_audio_delay_ms(-120);
+            expect(ad.settings_.audio_delay_ms == -100 || ad.settings_.audio_delay_ms == -150, "audio delay snaps to the 50 ms step");
+            ad.set_audio_delay_ms(-250);
+            ad.offline_ = false; ad.save_settings(); ad.flush_settings(true);
+            App back; prepare(back, profile); back.load_settings();
+            expect(back.settings_.audio_delay_ms == -250, "audio delay survives a settings file round trip");
+            expect(save_json(profile + "/settings.json", json{{"audio_delay_ms", 99999}}), "oversized audio delay fixture saved");
+            App big; prepare(big, profile); big.load_settings();
+            expect(big.settings_.audio_delay_ms == 5000, "oversized stored audio delay is clamped on load");
+            expect(save_json(profile + "/settings.json", json{{"audio_delay_ms", "bad"}}), "invalid audio delay fixture saved");
+            App bad; prepare(bad, profile); bad.load_settings();
+            expect(bad.settings_.audio_delay_ms == 0, "invalid stored audio delay falls back to 0");
+            expect(save_json(profile + "/settings.json", json{{"video_upscaler", "anime4k_hq"}}), "restore fixture saved");
+        }
         expect(save_json(profile + "/settings.json", json{{"video_upscaler", "anime4k_hq"}}),
                "legacy anime4k_hq fixture saved");
         App legacy_a4k; prepare(legacy_a4k, profile); legacy_a4k.load_settings();
@@ -526,6 +565,37 @@ struct AppProtocolTest {
         App fallback; prepare(fallback, directory); fallback.load_settings();
         expect(fallback.settings_.sub_vertical_offset == 0, "invalid vertical offset falls back to 0");
     }
+    static void oled_dimmer(const std::string& directory) {
+        const auto root = directory + "/oled-dimmer";
+        expect(make_dirs(root), "oled dimmer directory exists");
+        App app; prepare(app, root);
+        expect(app.settings_.oled_dimmer_minutes == 2, "OLED dimmer defaults to 2 minutes");
+        app.settings_.ui_language = app.ui_language = "en"; app.settings_.ui_language_mode = "en"; app.settings_refresh();
+        const int idx = row(app, "oled_dimmer_minutes");
+        expect(app.s_rows[idx].label == "OLED pause dimmer", "English label for the OLED dimmer");
+        app.settings_.ui_language = app.ui_language = "it"; app.settings_.ui_language_mode = "it"; app.settings_refresh();
+        expect(app.s_rows[idx].label == "Oscuramento pausa OLED", "Italian label for the OLED dimmer");
+        app.offline_ = false;
+        const int expected[] = {0, 1, 2, 5, 10};
+        for (int i = 0; i < 5; i++) {
+            app.set_setting_value(idx, float(i));
+            expect(app.settings_.oled_dimmer_minutes == expected[i], "OLED dimmer choice index maps to its minutes");
+        }
+        app.set_setting_value(idx, 99.0f);
+        expect(app.settings_.oled_dimmer_minutes == 10, "out-of-range OLED dimmer choice clamps to the last option");
+        app.set_setting_value(idx, 3.0f);
+        app.flush_settings(true);
+        App restored; prepare(restored, root); restored.load_settings();
+        expect(restored.settings_.oled_dimmer_minutes == 5, "OLED dimmer persists in settings.json");
+        for (int bad : {3, 7, -1, 60}) {
+            expect(save_json(root + "/settings.json", json{{"oled_dimmer_minutes", bad}}), "invalid dimmer fixture saved");
+            App invalid; prepare(invalid, root); invalid.load_settings();
+            expect(invalid.settings_.oled_dimmer_minutes == 2, "unsupported OLED dimmer minutes fall back to the default");
+        }
+        expect(save_json(root + "/settings.json", json{{"oled_dimmer_minutes", 0}}), "off dimmer fixture saved");
+        App off; prepare(off, root); off.load_settings();
+        expect(off.settings_.oled_dimmer_minutes == 0, "OLED dimmer Off (0) is a valid persisted choice");
+    }
     static void shared_login_preference(const std::string& directory) {
         const auto root = directory + "/shared-pref";
         expect(make_dirs(root), "shared-pref directory exists");
@@ -568,6 +638,7 @@ int main(int argc, char** argv) {
         AppProtocolTest::download_order(argv[1]);
         AppProtocolTest::subtitle_vertical_offset(argv[1]);
         AppProtocolTest::shared_login_preference(argv[1]);
+    AppProtocolTest::oled_dimmer(argv[1]);
         expect(unexpected_http == 0, "no HTTP is required to edit settings or navigate offline");
         std::cout << "PREFERENCES_TESTS_OK checks=" << checks << " real_http_requests=" << unexpected_http << '\n';
         return 0;

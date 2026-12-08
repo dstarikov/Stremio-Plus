@@ -10,7 +10,9 @@ extern "C" {
 enum stremio_heap_checkpoint {
     STREMIO_HEAP_APP_INITIALIZED = 1,
     STREMIO_HEAP_VIDEO_PRESENTED = 2,
-    STREMIO_HEAP_PLAYBACK_PERIODIC = 3
+    STREMIO_HEAP_PLAYBACK_PERIODIC = 3,
+    STREMIO_HEAP_IDLE_PERIODIC = 4,
+    STREMIO_HEAP_SEEK_TRACE = 5
 };
 
 enum stremio_allocation_operation {
@@ -37,6 +39,8 @@ void stremio_diagnostics_assert(const char* function, const char* file, int line
                                 const char* expression, uintptr_t caller);
 void stremio_diagnostics_allocation_failure(unsigned operation, size_t requested,
                                            size_t alignment, uintptr_t caller);
+void stremio_diagnostics_allocation_space(size_t requested, size_t heap_free,
+                                         size_t largest_heap_block, size_t largest_direct_extent);
 void stremio_diagnostics_heap_snapshot(unsigned checkpoint, size_t capacity,
                                       size_t used, size_t available,
                                       size_t observed_peak, uintptr_t caller);

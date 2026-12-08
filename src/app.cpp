@@ -1,4 +1,5 @@
 #include "app.h"
+#include "upscaling_layers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -139,10 +140,22 @@ void App::load_settings() {
 		settings_.server_url = jstr(j, "server_url");
 		settings_.builtin_torrents = jbool(j, "builtin_torrents", settings_.builtin_torrents);
 #endif
+		const auto tv_address = jstr(j, "samsung_tv_address");
+		if (samsung_tv::valid_address(tv_address)) {
+			settings_.samsung_tv_address = tv_address;
+			settings_.samsung_tv_token = jstr(j, "samsung_tv_token");
+		}
 		const double torrent_profile = jnum(j, "torrent_speed_profile", 2);
 		settings_.torrent_speed_profile = std::isfinite(torrent_profile) && torrent_profile >= 0 &&
 		    torrent_profile <= 2 && std::floor(torrent_profile) == torrent_profile ? int(torrent_profile) : 2;
 		const double stream_cache = jnum(j, "stream_cache_mode", 0);
+		const double read_ahead = jnum(j, "single_read_ahead_mib", 32);
+		settings_.single_read_ahead_mib =
+		    read_ahead == 16 || read_ahead == 64 || read_ahead == 128 ? int(read_ahead) : 32;
+		const int legacy_connections = jbool(j, "parallel_http_streaming", false) ? 6 : 1;
+		const double connections = jnum(j, "http_stream_connections", legacy_connections);
+		settings_.http_stream_connections = connections >= 1 && connections <= 6 &&
+		    std::floor(connections) == connections ? int(connections) : legacy_connections;
 		settings_.stream_cache_mode = std::isfinite(stream_cache) && stream_cache >= 0 &&
 		    stream_cache <= 2 && std::floor(stream_cache) == stream_cache ? int(stream_cache) : 0;
 		settings_.subtitle_langs = jstr(j, "subtitle_languages", settings_.subtitle_langs);
@@ -184,7 +197,12 @@ void App::load_settings() {
             ? media_volume.get<double>() : playback_volume::default_percent);
         settings_.seek_seconds = std::clamp(int(jnum(j, "seek_seconds", 10)), 5, 60);
         settings_.shoulder_seek_seconds = std::clamp(int(jnum(j, "shoulder_seek_seconds", 60)), 5, 300);
+        const double stick_multiplier = jnum(j, "max_stick_seek_multiplier", 8);
+        settings_.max_stick_seek_multiplier = 8;
+        for (int multiplier : Settings::seek_multipliers)
+            if (stick_multiplier == multiplier) settings_.max_stick_seek_multiplier = multiplier;
         settings_.subtitle_offset_ms = std::clamp(int(jnum(j, "subtitle_offset_ms", 0)), -10000, 10000);
+        { const double ad = jnum(j, "audio_delay_ms", 0); settings_.audio_delay_ms = std::isfinite(ad) ? std::clamp(int(std::lround(ad / 50.0)) * 50, -5000, 5000) : 0; }
         // The old numeric field also stored the forced-1080p default. A new
         // explicit key migrates existing installations to following the PS5.
         settings_.display_resolution = display_output_preference(jstr(j, "display_output_mode", "ps5"));
@@ -201,22 +219,12 @@ void App::load_settings() {
             legacy_language == "it" || legacy_language == "en" ? legacy_language : "auto", {"auto", "en", "it"});
         settings_.ui_language = resolve_ui_language(settings_.ui_language_mode, system_ui_language_);
         settings_.date_format = known("date_format", "short", {"short", "long", "numeric", "iso"});
+        settings_.use_24_hour_clock = jbool(j, "use_24_hour_clock", true);
         const double date_parts = jnum(j, "date_components", kAllDateComponents);
         settings_.date_components = std::isfinite(date_parts) ? int(std::clamp(date_parts, 0.0, double(kAllDateComponents))) : kAllDateComponents;
         settings_.controller_ambient_light = jbool(j, "controller_ambient_light", true);
         settings_.hdr_output = jbool(j, "hdr_output", true);
-        std::string raw_upscaler = jstr(j, "video_upscaler");
-        if (raw_upscaler == "anime4k_fast") raw_upscaler = "a4k_a_fast";
-        else if (raw_upscaler == "anime4k_hq") raw_upscaler = "a4k_a_hq";
-        settings_.video_upscaler = "off";
-        for (const char* allowed : {"off", "lanczos", "fsr1", "fsrcnnx",
-                                    "a4k_restore_fsr1", "a4k_restore_lanczos",
-                                    "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
-                                    "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
-                                    "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
-                                    "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"}) {
-            if (raw_upscaler == allowed) { settings_.video_upscaler = raw_upscaler; break; }
-        }
+        settings_.video_upscaler = upscaling::normalize(jstr(j, "video_upscaler"));
         const double video_sharp = jnum(j, "video_sharpening", 0);
         settings_.video_sharpening = std::isfinite(video_sharp) ? std::clamp(int(std::lround(video_sharp)), 0, 100) : 0;
         settings_.video_deband = known("video_deband", "off", {"off", "low", "medium", "high"});
@@ -230,6 +238,11 @@ void App::load_settings() {
         settings_.video_gamma = std::isfinite(v_gam) ? std::clamp(int(std::lround(v_gam)), 50, 150) : 100;
         settings_.video_aspect = known("video_aspect", "fit", {"fit", "fill", "stretch", "zoom_110", "zoom_120"});
         settings_.diagnostics_server = jbool(j, "diagnostics_server", false);
+        {
+            const double dim = jnum(j, "oled_dimmer_minutes", 2);
+            const int m = std::isfinite(dim) ? int(std::lround(dim)) : 2;
+            settings_.oled_dimmer_minutes = (m == 0 || m == 1 || m == 2 || m == 5 || m == 10) ? m : 2;
+        }
 
 		const json& ex = jobj(j, "extra_addons");
 		if (ex.is_array())
@@ -271,6 +284,7 @@ void App::load_settings() {
 	load_profile_account();
 	bt::Engine::get().set_speed_profile(static_cast<bt::SpeedProfile>(settings_.torrent_speed_profile));
 	NetStream::set_cache_mode(static_cast<NetStream::CacheMode>(settings_.stream_cache_mode));
+	NetStream::set_single_read_ahead(settings_.single_read_ahead_mib);
 	save_settings();
 	if (!was_migrated && settings_.profiles_migrated) flush_settings(true);
 }
@@ -306,6 +320,10 @@ void App::flush_settings(bool synchronous) {
         {"builtin_torrents", settings_.builtin_torrents},
         {"torrent_speed_profile", settings_.torrent_speed_profile},
         {"stream_cache_mode", settings_.stream_cache_mode},
+        {"http_stream_connections", settings_.http_stream_connections},
+        {"samsung_tv_address", settings_.samsung_tv_address},
+        {"samsung_tv_token", settings_.samsung_tv_token},
+        {"single_read_ahead_mib", settings_.single_read_ahead_mib},
         {"subtitle_languages", settings_.subtitle_langs}, {"auto_subtitles", settings_.auto_subtitles},
         {"subtitle_size", settings_.sub_size}, {"audio_languages", settings_.audio_langs},
         {"subtitle_color", settings_.sub_color}, {"subtitle_effect", settings_.sub_effect},
@@ -321,7 +339,9 @@ void App::flush_settings(bool synchronous) {
         {"sound_volume", settings_.sound_volume}, {"seek_seconds", settings_.seek_seconds},
         {"media_volume", settings_.media_volume},
         {"shoulder_seek_seconds", settings_.shoulder_seek_seconds},
+        {"max_stick_seek_multiplier", settings_.max_stick_seek_multiplier},
         {"date_format", settings_.date_format}, {"date_components", settings_.date_components},
+        {"use_24_hour_clock", settings_.use_24_hour_clock},
         {"controller_ambient_light", settings_.controller_ambient_light},
         {"hdr_output", settings_.hdr_output},
         {"video_upscaler", settings_.video_upscaler},
@@ -333,7 +353,9 @@ void App::flush_settings(bool synchronous) {
         {"video_gamma", settings_.video_gamma},
         {"video_aspect", settings_.video_aspect},
         {"diagnostics_server", settings_.diagnostics_server},
+        {"oled_dimmer_minutes", settings_.oled_dimmer_minutes},
         {"subtitle_offset_ms", settings_.subtitle_offset_ms},
+        {"audio_delay_ms", settings_.audio_delay_ms},
         {"display_output_mode", display_output_preference_name(settings_.display_resolution)},
 		{"display_refresh", settings_.display_refresh},
 		{"audio_passthrough", settings_.audio_passthrough},
@@ -790,7 +812,30 @@ void App::open_search() {
 	view = "search";
 	zone = "searchbox";
 	dirty_all();
-	on_button(Btn::Cross);
+	open_search_input();
+}
+
+void App::open_search_input() {
+	open_input("Search", view == "search" ? search_query : "", "Type, then press Enter",
+	           [this](const std::string& q) {
+		           if (!trim(q).empty()) start_search(trim(q));
+	           });
+}
+
+int App::section_index() const {
+	if (view == "search") return 1;
+	return nav_sel + (nav_sel > 0 ? 1 : 0);
+}
+
+void App::select_section(int index) {
+	static const char* const views[] = {"home", "discover", "library", "downloads", "settings"};
+	if (index == 1) {
+		if (search_query.empty()) open_search();
+		else set_view("search");
+		return;
+	}
+	if (index > 1) --index;
+	if (index >= 0 && index < int(std::size(views))) set_view(views[index]);
 }
 
 // Buttons that do the same thing on every page outside the player.
@@ -799,8 +844,16 @@ bool App::browse_shortcut(Btn b) {
 	switch (b) {
 	case Btn::L1:  // previous / next page of the menu
 	case Btn::R1: {
-		if (view == "search" || view == "addons") return false;
-		int next = nav_sel + (b == Btn::L1 ? -1 : 1);
+		if (view == "addons") return false;
+		int next = section_index() + (b == Btn::L1 ? -1 : 1);
+		if (next == 1) {
+			if (search_query.empty()) next += b == Btn::L1 ? -1 : 1;
+			else {
+				set_view("search");
+				return true;
+			}
+		}
+		if (next > 1) --next;
 		if (next < 0 || next > 4) return true;
 		set_view(views[next]);
 		return true;
@@ -823,6 +876,7 @@ bool App::browse_shortcut(Btn b) {
 
 void App::on_button(Btn b) {
 	if (home_startup_visible()) return;
+	if (watch_wake_dimmer()) return;  // the wake press is consumed
 	if (input_visible_) return;  // the system keyboard dialog has the controller
 	if (directory_picker_visible) { directory_picker_button(b); return; }
 	if (download_directory_notice) {
@@ -867,10 +921,7 @@ void App::on_button(Btn b) {
 	if (zone == "searchbox") {
 		switch (b) {
 		case Btn::Cross:
-			open_input("Search", view == "search" ? search_query : "", "Type, then press Enter",
-			           [this](const std::string& q) {
-				           if (!trim(q).empty()) start_search(trim(q));
-			           });
+			open_search_input();
 			break;
 		case Btn::Down: zone = "content"; break;
 		case Btn::Left:
@@ -999,8 +1050,7 @@ void App::refresh_clock() {
 	const std::time_t now = std::time(nullptr);
 	std::tm local{};
 	if (!localtime_r(&now, &local)) return;
-	char value[16];
-	std::snprintf(value, sizeof(value), "%02d:%02d", local.tm_hour, local.tm_min);
+	const auto value = calendar_time(local, settings_.use_24_hour_clock);
 	const auto current_date = calendar_date(local, settings_.ui_language, settings_.date_format, settings_.date_components);
 	if (clock != value || date != current_date) {
 		clock = value;

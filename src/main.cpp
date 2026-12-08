@@ -42,7 +42,8 @@ extern "C" {
 #include "display_output.h"
 #include "ps5_storage.h"
 #include "ui_language.h"
-extern "C" void ps5_load_modules(void);
+#include "ps5_keyboard.h"
+extern "C" int ps5_load_modules(void);
 #ifdef STREMIO_USE_LIBVLC
 extern "C" void vlc_ps5_vdec_prepare(void);
 extern "C" int vlc_ps5_vdec_queue_status(const char** stage, int* native_code);
@@ -128,11 +129,21 @@ Ps5UserProfile query_ps5_foreground_user() {
 void log_video_memory(const char* phase) {
     stremio_video_memory_stats memory{};
     stremio_video_memory_get_stats(&memory);
-    dlog("native large-block memory: phase=%s direct_MiB=%.2f peak_MiB=%.2f mapped=%u retired=%u heap_fallbacks=%llu allocation_failures=%llu release_failures=%llu",
+    dlog("native large-block memory: phase=%s direct_MiB=%.2f peak_MiB=%.2f mapped=%u retired=%u heap_fallbacks=%llu fallback_mapping_slots=%llu fallback_pool_limit=%llu fallback_direct_budget=%llu allocation_failures=%llu release_failures=%llu",
          phase, double(memory.direct_bytes) / (1 << 20), double(memory.direct_peak_bytes) / (1 << 20),
          memory.active_mappings, memory.retired_mappings,
-         (unsigned long long)memory.heap_fallbacks, (unsigned long long)memory.allocation_failures,
+         (unsigned long long)memory.heap_fallbacks,
+         (unsigned long long)memory.fallback_mapping_slots,
+         (unsigned long long)memory.fallback_pool_limit,
+         (unsigned long long)memory.fallback_direct_budget,
+         (unsigned long long)memory.allocation_failures,
          (unsigned long long)memory.release_failures);
+    if (memory.rejected_budget_queries) {
+        dlog("native direct budget rejection: phase=%s requested=%zu counted=%zu required=%zu queries=%u pending_ranges=%u has_contiguous=%u",
+             phase, memory.rejected_budget_requested, memory.rejected_budget_counted,
+             memory.rejected_budget_required, memory.rejected_budget_queries,
+             memory.rejected_budget_pending_ranges, memory.rejected_budget_has_contiguous);
+    }
 }
 #endif
 
@@ -147,6 +158,9 @@ void boot_step(const char* stage) {
 struct Options {
     std::string base, data, snapshot, scenario = "home", fixture, profile;
     std::string logs;  // the diagnostics log folder, for the diagnostics server
+#ifdef PLATFORM_PS5
+    int ps5_input_modules = 0;
+#endif
     int width = 1920, height = 1080;
     bool help = false;
 };
@@ -595,6 +609,7 @@ int run_interface(App& app, const Options& o) {
     if (startup_fg.id >= 0 && pad.user() != startup_fg.id) pad.switch_user(startup_fg.id);
 #endif
     MediaRemote remote;
+    ps5_keyboard::Input keyboard(o.ps5_input_modules);
     ControllerAmbientLight ambient;
 #else
     HostInput input_source;
@@ -655,7 +670,7 @@ int run_interface(App& app, const Options& o) {
                 const auto vp = hui::gfx::fit_viewport(surface.width, surface.height);
                 const int dst_w = std::max(1, int(std::lround(video_rect.w * vp.scale)));
                 const int dst_h = std::max(1, int(std::lround(video_rect.h * vp.scale)));
-                const auto mode = VideoUpscaler::parse_mode(app.settings().video_upscaler);
+                const auto layers = VideoUpscaler::parse_layers(app.settings().video_upscaler);
                 const auto deband = VideoUpscaler::parse_deband(app.settings().video_deband);
                 const VideoUpscaler::PictureSettings picture{
                     app.settings().video_brightness,
@@ -665,16 +680,17 @@ int run_interface(App& app, const Options& o) {
                 };
                 const bool hdr_active = hdr_pass && video.hdr_pq_texture_active();
                 if (texture) {
-                    if (app.w_video_compare != "none") {
-                        const auto left_mode = VideoUpscaler::parse_mode(app.w_video_compare);
-                        final_video_tex = upscaler.process_compare(
+                    if (app.w_video_compare) {
+                        const auto left = VideoUpscaler::parse_layers(app.w_video_left);
+                        const auto right = VideoUpscaler::parse_layers(app.w_video_right);
+                        final_video_tex = upscaler.compare_layers(
                             texture, video.width(), video.height(), dst_w, dst_h,
-                            left_mode, mode, app.settings().video_sharpening,
+                            left, right, app.settings().video_sharpening,
                             float(app.w_video_split_pct) / 100.0f, hdr_active, deband, picture);
                     } else {
-                        final_video_tex = upscaler.process(
+                        final_video_tex = upscaler.process_layers(
                             texture, video.width(), video.height(), dst_w, dst_h,
-                            mode, app.settings().video_sharpening, hdr_active, deband, picture);
+                            layers, app.settings().video_sharpening, hdr_active, deband, picture);
                     }
                 }
                 upscaled_hdr_tex = hdr_active && final_video_tex != 0 && upscaler.active_last_frame();
@@ -688,6 +704,15 @@ int run_interface(App& app, const Options& o) {
         }
         hui::ui::Canvas base{base_list, fonts, 0, elapsed};
         hui::ui::Canvas overlay{overlay_list, fonts, renderer.glass_texture(), elapsed};
+        if (app.watching() && app.w_video_compare && !app.launch_visible && video_draw_rect.h > 0) {
+            const float split_x = video_rect.x + video_rect.w * app.w_video_split_pct / 100.0f;
+            if (split_x >= video_draw_rect.x + 3 && split_x <= video_draw_rect.x + video_draw_rect.w - 3) {
+                overlay_list.rounded_rect({split_x - 3, video_draw_rect.y, 6, video_draw_rect.h},
+                                          0, hui::gfx::Color::rgb(0x000000, .85f));
+                overlay_list.rounded_rect({split_x - 1.5f, video_draw_rect.y, 3, video_draw_rect.h},
+                                          0, hui::gfx::Color::rgb(0xffffff, .95f));
+            }
+        }
         ui.draw_base(app, base); ui.draw_overlays(app, overlay);
         renderer.begin(); renderer.draw(base_list);
         if (ui.wants_glass()) {
@@ -820,7 +845,17 @@ int run_interface(App& app, const Options& o) {
         input = tracker.update(std::span<const hui::PadSample>(samples.data(), count), std::uint64_t(now));
         const auto remote_frame = remote.poll(std::uint64_t(now));
         merge_remote_input(input, remote_frame.input);
-        for (std::size_t i = 0; i < remote_frame.count; ++i) app.on_media_command(remote_frame.commands[i]);
+        const bool system_keyboard = keyboard.poll_search(app, pad.user());
+        const auto keyboard_frame = keyboard.poll_keys(pad.user(), std::uint64_t(now),
+                                                       input.intercepted || system_keyboard);
+        if (system_keyboard) input = {};
+        else {
+            merge_remote_input(input, keyboard_frame);
+            if (app.settings().diagnostics_server && keyboard_frame.nav != hui::Direction::none &&
+                !keyboard_frame.nav_repeat)
+                dlog("native keyboard: navigation=%d delivered=%d", int(keyboard_frame.nav), int(input.nav));
+            for (std::size_t i = 0; i < remote_frame.count; ++i) app.on_media_command(remote_frame.commands[i]);
+        }
 #else
         const auto samples = input_source.poll(app, std::uint64_t(now));
         input = tracker.update(samples, std::uint64_t(now));
@@ -864,7 +899,7 @@ int run_interface(App& app, const Options& o) {
             diag_server::set_status(status.dump());
         }
         const bool upscaler_active = app.settings().video_upscaler != "off" ||
-            app.settings().video_sharpening > 0 || app.w_video_compare != "none" ||
+            app.settings().video_sharpening > 0 || app.w_video_compare ||
             app.settings().video_deband != "off" || app.settings().video_brightness != 0 ||
             app.settings().video_contrast != 100 || app.settings().video_saturation != 100 ||
             app.settings().video_gamma != 100;
@@ -936,6 +971,7 @@ int run_interface(App& app, const Options& o) {
             break;
         }
         if (!app.watching()) {
+            if (video.has_frame()) upscaler.release();
             video.clear();
             frame = {};
             last_video_w = last_video_h = 0;
@@ -1030,7 +1066,8 @@ int run_interface(App& app, const Options& o) {
             dlog("composition timing: hdr=%d {%s}", int(hdr_out::scanout_hdr()), composition_text);
             allocation_times.reset(); plane_times.reset(); conversion_times.reset(); composition_times.reset();
 #ifdef PLATFORM_PS5_NATIVE
-            if (app.watching()) stremio_heap_snapshot(STREMIO_HEAP_PLAYBACK_PERIODIC);
+            stremio_heap_snapshot(app.watching() ? STREMIO_HEAP_PLAYBACK_PERIODIC
+                                                 : STREMIO_HEAP_IDLE_PERIODIC);
             log_video_memory(app.watching() ? "playing" : "idle");
 #endif
             report_frames = 0; report_start = now;
@@ -1118,7 +1155,7 @@ int main(int argc, char** argv) {
     dlog("hwdec: pre-storage query cache successful=%u attempted=%u", cached_queries_ok, cached_queries);
 #endif
     boot_step("loading system modules");
-    ps5_load_modules();
+    o.ps5_input_modules = ps5_load_modules();
     boot_step("system modules ready");
 #endif
     int result = 1;

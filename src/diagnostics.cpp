@@ -788,6 +788,17 @@ extern "C" void stremio_diagnostics_allocation_failure(unsigned operation, std::
     }
 }
 
+extern "C" void stremio_diagnostics_allocation_space(std::size_t requested, std::size_t heap_free,
+                                                     std::size_t largest_heap_block, std::size_t largest_direct_extent) {
+    CrashRecord record;
+    record.header();
+    record.literal("event=allocation_space requested="); record.number(requested);
+    record.literal(" heap_free="); record.number(heap_free);
+    record.literal(" largest_heap_block="); record.number(largest_heap_block);
+    record.literal(" largest_direct_extent="); record.number(largest_direct_extent);
+    record.finish(true);
+}
+
 extern "C" void stremio_diagnostics_heap_snapshot(unsigned checkpoint, std::size_t capacity,
                                                   std::size_t used, std::size_t available,
                                                   std::size_t observed_peak, std::uintptr_t caller) {

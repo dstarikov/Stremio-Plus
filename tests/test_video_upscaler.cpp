@@ -211,6 +211,8 @@ int main(int argc, char** argv) {
         const size_t mid_idx = (size_t(dst_h / 2) * dst_w + (dst_w / 2)) * 4;
         check(cmp_rgba[mid_idx + 0] > 240 && cmp_rgba[mid_idx + 1] > 240 && cmp_rgba[mid_idx + 2] > 240,
               "split compare draws white divider line");
+        check(cmp_rgba[mid_idx + 4] < 10 && cmp_rgba[mid_idx - 8] < 10,
+              "split compare outlines the white divider on both sides");
         // Verify left vs right halves differ across the bright box edge
         int diff_sum = 0;
         for (int y = 60; y < 120; ++y) {
@@ -219,6 +221,23 @@ int main(int argc, char** argv) {
             diff_sum += std::abs(int(cmp_rgba[lx]) - int(cmp_rgba[rx]));
         }
         check(diff_sum > 0, "split compare left half differs from right half");
+        ++checks;
+
+        using Mode = VideoUpscaler::UpscalerMode;
+        using Deband = VideoUpscaler::DebandMode;
+        const auto layers = VideoUpscaler::parse_layers("a4k_restore,fsr1");
+        check(layers == std::vector{Mode::A4kRestore, Mode::Fsr1}, "parses ordered layers");
+        out = up.process_layers(src_tex, src_w, src_h, dst_w, dst_h, layers, 0, false, Deband::Off, {});
+        check(out != src_tex && up.output_width() == dst_w && up.output_height() == dst_h,
+              "standalone restoration feeds the following resize layer");
+        const auto layered = read_tex_rgba8(out, dst_w, dst_h);
+        check(has_non_black(layered) && glGetError() == GL_NO_ERROR, "layered resize produces a valid image");
+        const auto right = VideoUpscaler::parse_layers("lanczos,a4k_restore");
+        out = up.compare_layers(src_tex, src_w, src_h, dst_w, dst_h, layers, right,
+                                10, 0.5f, false, Deband::Off, {});
+        const auto both = read_tex_rgba8(out, dst_w, dst_h);
+        check(has_non_black(both) && both[mid_idx] > 240 && glGetError() == GL_NO_ERROR,
+              "two independent multi-layer sides produce a valid split image");
         ++checks;
 
         up.release();

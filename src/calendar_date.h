@@ -9,3 +9,4 @@ constexpr int kAllDateComponents = DateWeekday | DateDay | DateMonth | DateYear;
 std::string calendar_date(const std::tm& local, const std::string& language,
                           const std::string& format, int components);
 std::string calendar_date_now(const std::string& language, const std::string& format, int components);
+std::string calendar_time(const std::tm& local, bool use_24_hour_clock);

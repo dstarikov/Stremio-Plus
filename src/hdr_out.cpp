@@ -10,6 +10,7 @@
 
 #include <GL/glcorearb.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -248,6 +249,11 @@ bool ensure_program() {
 }
 
 bool ensure_target(int w, int h) {
+    // The interface is laid out on a 1920x1080 canvas. Keep the separate
+    // premultiplied overlay within that budget even on a 4K scan-out.
+    const double scale = std::min({1.0, 1920.0 / w, 1080.0 / h});
+    w = std::max(1, static_cast<int>(w * scale));
+    h = std::max(1, static_cast<int>(h * scale));
     if (g.ui_fbo != 0 && g.ui_w == w && g.ui_h == h) return true;
     if (g.ui_fbo != 0) {
         glDeleteFramebuffers(1, &g.ui_fbo);
@@ -259,8 +265,8 @@ bool ensure_target(int w, int h) {
     glBindTexture(GL_TEXTURE_2D, g.ui_tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glGenFramebuffers(1, &g.ui_fbo);
@@ -329,6 +335,7 @@ bool prepare(bool want) {
     }
 #endif
     if (!effective) {
+        if (!g.hdr && g.ui_fbo) discard_targets();
         g.want_prev = false;
         g.link_sdr = false;
         if (want && !g.enabled) set_status("Off: disabled in Settings");
@@ -381,7 +388,7 @@ bool update(bool want) {
         if (switch_scanout(false, &rc)) {
             g.hdr = false;
             g.restore_failures = 0;
-            if (g.gl_failed) discard_targets();
+            discard_targets();
             if (!g.gl_failed) set_status("Off");
         } else {
             ++g.restore_failures;
@@ -432,11 +439,11 @@ bool present(hui::gfx::Renderer& renderer, int width, int height, uint32_t video
     }
     // The interface into a transparent target (colour comes out premultiplied, alpha is the coverage)...
     glBindFramebuffer(GL_FRAMEBUFFER, g.ui_fbo);
-    glViewport(0, 0, width, height);
+    glViewport(0, 0, g.ui_w, g.ui_h);
     glDisable(GL_SCISSOR_TEST);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    renderer.present(g.ui_fbo, width, height);
+    renderer.present(g.ui_fbo, g.ui_w, g.ui_h);
 
     // ...then the video and the interface into the scan-out as 2:10:10:10 words.
     const hui::gfx::Viewport vp = hui::gfx::fit_viewport(width, height);

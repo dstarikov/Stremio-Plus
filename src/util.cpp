@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include <cerrno>
 #include <cstdarg>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -303,19 +305,17 @@ std::string iso8601_now() {
 }
 
 int64_t iso8601_to_ms(const std::string& s) {
+	using namespace std::chrono;
 	int y, mo, d, h = 0, mi = 0;
 	double sec = 0;
 	if (sscanf(s.c_str(), "%d-%d-%dT%d:%d:%lf", &y, &mo, &d, &h, &mi, &sec) < 3) return 0;
-	struct tm tm;
-	memset(&tm, 0, sizeof(tm));
-	tm.tm_year = y - 1900;
-	tm.tm_mon = mo - 1;
-	tm.tm_mday = d;
-	tm.tm_hour = h;
-	tm.tm_min = mi;
-	tm.tm_sec = int(sec);
-	time_t t = timegm(&tm);
-	return int64_t(t) * 1000 + int64_t((sec - int(sec)) * 1000);
+	if (y < 1 || y > 9999 || mo < 1 || mo > 12 || d < 1 || d > 31 ||
+	    h < 0 || h > 23 || mi < 0 || mi > 59 || !std::isfinite(sec) || sec < 0 || sec >= 61)
+		return 0;
+	const auto date = year(y) / mo / d;
+	if (!date.ok()) return 0;
+	return duration_cast<milliseconds>(sys_days(date).time_since_epoch() + hours(h) + minutes(mi)).count()
+	       + std::llround(sec * 1000);
 }
 
 std::string format_clock() {

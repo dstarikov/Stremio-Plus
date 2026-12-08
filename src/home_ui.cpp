@@ -1,3 +1,4 @@
+#include "upscaling_layers.h"
 // Stremio PS5 - Native catalog, detail, settings and player presentation.
 // Copyright (C) 2026 LoZazaMastro and contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -6,6 +7,7 @@
 #include "app.h"
 #include "subtitles.h"
 
+#include "core/held_step.hpp"
 #include "core/input.hpp"
 #include "core/tween.hpp"
 #include "ui/components/button.hpp"
@@ -607,7 +609,6 @@ struct HomeUi::Impl {
     ui::Form settings;
     ui::TabBar season;
     ui::Carousel episodes;
-    ui::PushButton detail_library;
     ui::TabBar sources;
     ui::ListView streams, choices, audio, subtitles, downloads, directories;
     ui::Carousel download_wheel;
@@ -620,7 +621,9 @@ struct HomeUi::Impl {
     ui::Slider subtitle_delay;
     ui::Form sub_settings;
     ui::Form video_settings;
+    bool video_compare_rows = false;
     ui::MediaControls media;
+    std::size_t media_chapter_count = 0;
     ui::ProgressBar work, launch_work, directory_move;
     ui::Spinner spinner, launch_spinner, playback_spinner, directory_spinner;
     ui::EmptyState empty;
@@ -649,13 +652,32 @@ struct HomeUi::Impl {
     std::string old_hero_name, old_hero_image, old_hero_logo, old_hero_desc, old_hero_meta;
     hui::tween::Spring row_scroll, page_enter, watch_alpha;
     hui::tween::Spring download_position, download_lift;
-    float hero_mix = 1, time = 0, delay_focus = 0, next_enter = 0;
+    float hero_mix = 1, time = 0, next_enter = 0;
+    hui::HeldStep shoulder_seek_hold{Action::page_prev, Action::page_next};
+    float input_dt = 0;
+    float seek_hold_started = 0, last_seek_step = 0;
+    Direction seek_direction = Direction::none;
+    int section_focus = 0;
+    int source_tab_focus = -1;
+    std::string section_return_zone = "content";
+    float dimmer_alpha = 0;
+    bool subtitle_delay_focused = true;
+    bool transport_row_focused = false;
+    bool track_tabs_focused = false;
+    int last_tracks_tab = -1;
     bool last_input = false, last_dropdown = false, last_launch = false;
+    bool dropdown_has_details = false;
+    bool seeking_expanded = false;
+    bool keyboard_text_focused = false;
     bool use_dialog = false;
     float shelf_top = 506;
     bool last_contrast = false;
 
     explicit Impl(TextureLookup lookup) : textures(std::move(lookup)) {
+        // Keep repeats inside the player's 300 ms seek coalescing window.
+        shoulder_seek_hold.delay = .24f;
+        shoulder_seek_hold.interval = .16f;
+        shoulder_seek_hold.fast_interval = .16f;
         page_enter.snap(1);
         watch_alpha.snap(1);
         nav.style.kind = ui::TabKind::underline;
@@ -666,7 +688,7 @@ struct HomeUi::Impl {
         nav.style.text_size = 25;
         nav.style.track = false;
         nav.style.on_page = true;
-        nav.style.focus_ring = false;
+        nav.style.focus_ring = true;
         nav.style.glyph_width = 0;
         nav.style.glyph_gap = 0;
         nav.set_focused(false);
@@ -681,21 +703,9 @@ struct HomeUi::Impl {
         search.style.padding = 20;
         search.style.rumble = 0;
         search.glyph = ui::Button::triangle;
-        search.set_bounds({1180, 183, 644, 64});
+        search.set_bounds({kLeft, 244, 644, 62});
         search.icon = [](Canvas& canvas, const Rect& box, Color ink, float) {
             icon(canvas, box, 5, ink);
-        };
-
-        detail_library.style.role = ui::ButtonRole::secondary;
-        detail_library.style.justify = ui::ButtonJustify::center;
-        detail_library.style.icon_size = 22;
-        detail_library.style.gap = 12;
-        detail_library.style.text_size = 22;
-        detail_library.style.padding = 20;
-        detail_library.style.rumble = 0;
-        detail_library.set_bounds({kRight - 420, 200, 420, 56});
-        detail_library.icon = [](Canvas& canvas, const Rect& box, Color ink, float) {
-            icon(canvas, box, 14, ink);
         };
 
         grid.style.card.art_aspect = 2.0f / 3.0f;
@@ -887,7 +897,7 @@ struct HomeUi::Impl {
         sources.style.text_size = 23;
         sources.style.padding = 22;
         sources.style.track = false;
-        sources.style.focus_ring = false;
+        sources.style.focus_ring = true;
         sources.style.on_page = true;
         sources.set_focused(false);
 
@@ -958,6 +968,7 @@ struct HomeUi::Impl {
         media.style.show_repeat = false;
         media.style.show_skip = false;
         media.style.show_tracks = false;
+        media.style.show_settings = true;
         media.style.show_volume = false;
         media.style.panel = false;
         media.style.padding = 30;
@@ -1008,7 +1019,20 @@ struct HomeUi::Impl {
         dropdown.style.padding = 38;
         dropdown.style.title_size = 34;
         dropdown.style.handle = false;
-        dropdown.content = [this](Canvas& c, const Rect&, float) { choices.draw(c); };
+        dropdown.content = [this](Canvas& c, const Rect& area, float) {
+            choices.draw(c);
+            if (!dropdown_has_details || !model || !model->dd_visible ||
+                model->dd_sel < 0 || model->dd_sel >= static_cast<int>(model->dd_options.size())) return;
+            const auto& item = model->dd_options[model->dd_sel];
+            if (item.description.empty()) return;
+            const auto box = dropdown_details_bounds(area);
+            c.list.bordered_rect(box, 14, theme.surface_high, 1, theme.outline);
+            if (!item.detail.empty())
+                text(c, c.fonts.semibold, item.detail, box.x + 24, box.y + 34, 22,
+                     theme.accent, box.w - 48);
+            ui::paragraph(c.list, c.fonts.regular, item.description, box.x + 24,
+                          box.y + (item.detail.empty() ? 39 : 68), 23, box.w - 48, 28, theme.text, 3);
+        };
 
         login_retry.style.role = ui::ButtonRole::primary;
         login_retry.style.rumble = 0;
@@ -1270,7 +1294,6 @@ struct HomeUi::Impl {
         component_theme(filters, reduced);
         component_theme(settings, reduced);
         component_theme(season, reduced);
-        component_theme(detail_library, reduced);
         component_theme(sources, reduced);
         component_theme(episodes, reduced);
         component_theme(streams, reduced);
@@ -1470,6 +1493,14 @@ struct HomeUi::Impl {
         text(c, c.fonts.regular, source, left, box.y + 78, 22, theme.text_muted, right - left - 18);
         float x = left;
         const float y = box.y + 101;
+        for (const auto& tag : stream.release_tags) {
+            const char* label = tag == "dubbed" ? tr("Doppiato", "Dubbed")
+                              : tag == "subbed" ? tr("Sottotitolato", "Subbed")
+                              : tag == "dual_audio" ? tr("Doppio audio", "Dual audio")
+                              : tag == "multi_audio" ? tr("Audio multiplo", "Multi-audio")
+                              : tr("Sottotitoli", "Subtitles");
+            x += badge(c, x, y, label, theme.accent, -1, right - x) + 12;
+        }
         // Flags and seed counts never share a clipped release-name line.
         // Unknown counts remain explicit; a missing value is not zero.
         const std::string seed_count = stream.seeders >= 0 ? std::to_string(stream.seeders) : "—";
@@ -1479,7 +1510,7 @@ struct HomeUi::Impl {
             metadata_room += std::min(220.0f, c.fonts.semibold.measure(seed_label, 20) + 50) + 12;
         if (!stream.quality.empty()) metadata_room += c.fonts.semibold.measure(stream.quality, 20) + 36;
         if (!stream.size.empty()) metadata_room += c.fonts.semibold.measure(stream.size, 20) + 36;
-        const float flag_room = right - left - metadata_room;
+        const float flag_room = right - x - metadata_room;
         int max_flags = std::clamp(static_cast<int>(flag_room / 90), 1, 12);
         if (max_flags < static_cast<int>(stream.languages.size()))
             max_flags = std::max(1, std::min(max_flags, static_cast<int>((flag_room - 48) / 90)));
@@ -1793,21 +1824,28 @@ struct HomeUi::Impl {
     }
     void sync_settings(const App& app) {
         std::string schema = app.ui_language;
+        schema += seeking_expanded ? "+" : "-";
         for (const auto& source : app.s_rows) schema += source.id + "/" + source.kind + ";";
+        const auto seeking_child = [](const std::string& id) {
+            return id == "seek_seconds" || id == "shoulder_seek_seconds" || id == "max_stick_seek_multiplier";
+        };
         if (schema != settings_schema) {
             settings_schema = std::move(schema);
             settings.clear();
-            const auto section = [](const std::string& id) {
+            const auto section = [&](const std::string& id) {
                 if (id == "display_resolution" || id == "display_refresh" || id == "hdr_output" ||
                     id == "video_upscaler" || id == "video_sharpening" ||
                     id == "video_deband" || id == "video_aspect" ||
                     id == "video_brightness" || id == "video_contrast" ||
-                    id == "video_saturation" || id == "video_gamma") return 1;
-                if (id == "audio_languages" || id == "audio_passthrough") return 2;
+                    id == "video_saturation" || id == "video_gamma" || id == "oled_dimmer_minutes") return 1;
+                if (id == "audio_languages" || id == "audio_passthrough" || id == "audio_delay_ms" ||
+                    id == "samsung_tv") return 2;
                 if (id.rfind("subtitle_", 0) == 0 || id == "auto_subtitles") return 3;
-                if (id == "autoplay_next" || id == "next_episode_delay_seconds" || id == "seek_seconds" || id == "shoulder_seek_seconds" || id == "stream_cache_mode" || id == "show_stats") return 4;
+                if (id == "autoplay_next" || id == "next_episode_delay_seconds" || id == "seeking" ||
+                    seeking_child(id) || id == "stream_cache_mode" || id == "show_stats") return 4;
                 if (id == "download_directory" || id == "torrent_speed_profile" || id == "addons" || id == "reload" || id == "server_url") return 5;
-                if (id == "reduced_motion" || id == "high_contrast" || id == "controller_ambient_light" || id == "ui_sounds" || id == "sound_volume") return 6;
+                if (id == "reduced_motion" || id == "high_contrast" || id == "controller_ambient_light" ||
+                    id == "ui_sounds" || id == "sound_volume") return 6;
                 if (id == "diagnostics_server" || id == "exit") return 7;
                 return 0;
             };
@@ -1820,6 +1858,7 @@ struct HomeUi::Impl {
                 for (std::size_t i = 0; i < app.s_rows.size(); ++i) {
                 const auto& source = app.s_rows[i];
                 if (section(source.id) != group) continue;
+                if (!seeking_expanded && seeking_child(source.id)) continue;
                 if (!header) { settings.add_header(headers[static_cast<size_t>(group)]); header = true; }
                 const int index = static_cast<int>(i);
                 if (source.kind == "toggle")
@@ -1831,7 +1870,7 @@ struct HomeUi::Impl {
                     if (source.id.find("volume") != std::string::npos || source.id == "subtitle_background_opacity" ||
                         source.id == "video_sharpening" || source.id == "video_contrast" ||
                         source.id == "video_saturation" || source.id == "video_gamma") row.unit = " %";
-                    else if (source.id == "subtitle_offset_ms") row.unit = " ms";
+                    else if (source.id == "subtitle_offset_ms" || source.id == "audio_delay_ms") row.unit = " ms";
                     else if (source.id == "subtitle_vertical_offset") row.unit = " px";
                     else if (source.id == "seek_seconds" || source.id == "shoulder_seek_seconds") row.unit = " s";
                 } else settings.add_action(index, translated(source.label));
@@ -1849,6 +1888,8 @@ struct HomeUi::Impl {
             row->description.clear();
             row->disabled = !source.enabled;
             row->text = translated(source.value);
+            if (source.id == "seeking")
+                row->text = seeking_expanded ? tr("Comprimi", "Collapse") : tr("Espandi", "Expand");
             row->chevron = source.kind == "choice" || source.kind == "text" || source.kind == "action" || source.kind == "checklist";
             row->danger = source.id == "exit" || source.id == "clear_cache";
             if (source.kind == "toggle") settings.set_toggle(index, source.on);
@@ -1901,16 +1942,8 @@ struct HomeUi::Impl {
             episodes.set_items(std::move(ep));
             episodes.enter();
         }
-        const bool library_focused = app.d_library_focus && !modal(app);
-        detail_library.label = app.d_in_library
-            ? tr("Rimuovi dalla libreria", "Remove from library")
-            : tr("Aggiungi alla libreria", "Add to library");
-        detail_library.style.role = app.d_in_library ? ui::ButtonRole::primary : ui::ButtonRole::secondary;
-        detail_library.glyph = library_focused ? ui::Button::cross : ui::Button::none;
-        detail_library.set_active(library_focused);
-
         episodes.set_focus(app.d_episode_sel, episode_changed);
-        episodes.set_active(app.d_zone != "streams" && !app.d_library_focus && !modal(app));
+        episodes.set_active(app.d_zone != "streams" && !modal(app));
         bool season_changed = season.tabs().size() != app.d_seasons.size();
         if (!season_changed) for (std::size_t i = 0; i < app.d_seasons.size(); ++i)
             if (season.tabs()[i].label != translated(app.d_seasons[i].value)) season_changed = true;
@@ -1938,8 +1971,8 @@ struct HomeUi::Impl {
         }
         sync_list(streams, streams_stamp, std::move(list));
         streams.set_focus(app.d_stream_sel, false);
-        streams.set_active(app.d_zone == "streams" && !app.d_library_focus && !modal(app));
-        streams.style.highlight.kind = app.d_zone == "streams" && !app.d_library_focus && !modal(app)
+        streams.set_active(app.d_zone == "streams" && source_tab_focus < 0 && !modal(app));
+        streams.style.highlight.kind = app.d_zone == "streams" && source_tab_focus < 0 && !modal(app)
                                      ? ui::HighlightKind::ring : ui::HighlightKind::none;
         const Rect stream_rect = app.d_series ? Rect{kLeft, 548, kWidth, 410}
                                               : Rect{1016, 410, 808, 546};
@@ -1953,8 +1986,13 @@ struct HomeUi::Impl {
             for (std::size_t i = 0; i < app.d_sources.size(); ++i) tabs[i].label = translated(app.d_sources[i].value);
             sources.set_tabs(std::move(tabs));
         }
-        sources.set_active(app.d_source_sel, false);
-        sources.set_focused(false);
+        sources.set_active(source_tab_focus >= 0 ? source_tab_focus : app.d_source_sel, false);
+        sources.set_focused(source_tab_focus >= 0 && !modal(app));
+    }
+
+    static Rect dropdown_details_bounds(const Rect& area) {
+        constexpr float height = 152;
+        return {area.x, area.y + area.h - height, area.w, height};
     }
 
     void sync_overlays(const App& app) {
@@ -1980,6 +2018,8 @@ struct HomeUi::Impl {
         if (source_info.is_open()) place(source_text, source_info.content_rect());
         if (app.dd_visible) {
             use_dialog = !app.dd_multiselect && confirmation(app);
+            dropdown_has_details = std::any_of(app.dd_options.begin(), app.dd_options.end(),
+                [](const auto& option) { return !option.description.empty(); });
             std::vector<ui::ListItem> options;
             for (const auto& source : app.dd_options) {
                 ui::ListItem item;
@@ -2014,7 +2054,9 @@ struct HomeUi::Impl {
                 if (!dropdown.is_open()) dropdown.open(pending);
                 dialog.dismiss();
                 sync_list(choices, choices_stamp, std::move(options));
-                place(choices, dropdown.content_rect());
+                auto area = dropdown.content_rect();
+                if (dropdown_has_details) area.h = dropdown_details_bounds(area).y - area.y - 16;
+                place(choices, area);
                 choices.set_focus(app.dd_sel, false);
                 choices.set_active(true);
             }
@@ -2037,10 +2079,20 @@ struct HomeUi::Impl {
                 keyboard.set_shift(ui::KeyboardShift::off);
                 keyboard.set_focus(1, 0);
                 keyboard.enter();
+                keyboard_text_focused = false;
             }
             if (input.text() != app.input_value) input.set_text(app.input_value);
-            input.set_label(tr("TESTO", "TEXT"));
+            input.set_active(keyboard_text_focused);
+            keyboard.set_active(!keyboard_text_focused);
+#ifdef PLATFORM_PS5
+            const bool search_input = app.input_title == "Search";
+            input.set_helper(search_input ? tr("Premi Su dalla prima riga per scegliere la tastiera PS5.",
+                                               "Press Up from the top row to select the PS5 keyboard.")
+                                          : translated(app.input_hint));
+#else
             input.set_helper(translated(app.input_hint));
+#endif
+            input.set_label(tr("TESTO", "TEXT"));
             const auto area = keyboard_sheet.content_rect();
             input.set_bounds({area.x + 112, area.y + 10, area.w - 224, 144});
             keyboard.set_bounds({area.x + 180, area.y + 186, area.w - 360, area.h - 204});
@@ -2061,6 +2113,8 @@ struct HomeUi::Impl {
         if (app.watching() && app.menu_visible) {
             tracks.set_title(tr("Audio e sottotitoli", "Audio and subtitles"));
             if (!tracks.is_open()) tracks.open(pending);
+            if (app.m_col != last_tracks_tab) subtitle_delay_focused = true;
+            last_tracks_tab = app.m_col;
             std::vector<ui::ListItem> audio_items, sub_items;
             for (const auto& source : app.m_audio) {
                 ui::ListItem item;
@@ -2071,6 +2125,7 @@ struct HomeUi::Impl {
             for (const auto& source : app.m_subs) {
                 ui::ListItem item;
                 item.title = translated(source.label);
+                item.subtitle = source.description;
                 if (source.active) item.badge = tr("ATTIVO", "ACTIVE");
                 sub_items.push_back(std::move(item));
             }
@@ -2078,23 +2133,23 @@ struct HomeUi::Impl {
             sync_list(subtitles, subs_stamp, std::move(sub_items));
             const auto area = tracks.content_rect();
             track_tabs.set_bounds({area.x, area.y, area.w, 60});
-            place(audio, {area.x, area.y + 86, area.w, area.h - 224});
-            place(subtitles, audio.bounds());
+            place(audio, {area.x, area.y + 86, area.w, area.h - 96});
+            place(subtitles, {area.x, area.y + 216, area.w, area.h - 226});
             audio.set_focus(app.m_audio_sel, false);
             subtitles.set_focus(app.m_sub_sel, false);
-            audio.set_active(app.m_col == 0 && delay_focus <= 0);
-            subtitles.set_active(app.m_col == 1 && delay_focus <= 0);
-            audio.style.highlight.kind = app.m_col == 0 && delay_focus <= 0
+            audio.set_active(app.m_col == 0);
+            subtitles.set_active(app.m_col == 1 && !subtitle_delay_focused);
+            audio.style.highlight.kind = app.m_col == 0
                                        ? ui::HighlightKind::ring : ui::HighlightKind::none;
-            subtitles.style.highlight.kind = app.m_col == 1 && delay_focus <= 0
+            subtitles.style.highlight.kind = app.m_col == 1 && !subtitle_delay_focused
                                            ? ui::HighlightKind::ring : ui::HighlightKind::none;
             track_tabs.set_active(app.m_col);
-            subtitle_delay.set_bounds({area.x, area.y + area.h - 111, area.w, 102});
+            subtitle_delay.set_bounds({area.x, area.y + 86, area.w, 102});
             subtitle_delay.set_label(tr("Ritardo dei sottotitoli", "Subtitle delay"));
             const auto sign = app.m_delay.find_first_of("+-");
             const float delay = sign == std::string::npos ? 0 : number(app.m_delay.substr(sign));
             subtitle_delay.set_value(delay);
-            subtitle_delay.set_active(delay_focus > 0);
+            subtitle_delay.set_active(app.m_col == 1 && subtitle_delay_focused);
             if (sub_settings.row_count() == 0) rebuild_sub_settings();
             sub_settings.set_bounds(audio.bounds());
             const auto& prefs = app.settings();
@@ -2105,39 +2160,19 @@ struct HomeUi::Impl {
             sub_settings.set_choice(4, prefs.sub_color == "yellow" ? 1 : prefs.sub_color == "green" ? 2 : prefs.sub_color == "cyan" ? 3 : 0);
             sub_settings.set_choice(5, prefs.sub_effect == "none" ? 0 : prefs.sub_effect == "outline" ? 1 : prefs.sub_effect == "raised" ? 3 : prefs.sub_effect == "depressed" ? 4 : 2);
             sub_settings.set_choice(6, prefs.sub_font == "serif" ? 1 : prefs.sub_font == "mono" ? 2 : 0);
-            sub_settings.set_active(app.m_col == 2 && delay_focus <= 0);
-            sub_settings.style.highlight.kind = app.m_col == 2 && delay_focus <= 0
+            sub_settings.set_active(app.m_col == 2);
+            sub_settings.style.highlight.kind = app.m_col == 2
                                               ? ui::HighlightKind::ring : ui::HighlightKind::none;
-            if (video_settings.row_count() == 0) rebuild_video_settings();
-            video_settings.set_bounds(audio.bounds());
-            static constexpr const char* kUpscalerIds[] = {
-                "off", "lanczos", "fsr1", "fsrcnnx",
-                "a4k_restore_fsr1", "a4k_restore_lanczos",
-                "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
-                "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
-                "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
-                "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
-            };
-            int up_idx = 0;
-            for (int i = 0; i < int(std::size(kUpscalerIds)); ++i) {
-                if (prefs.video_upscaler == kUpscalerIds[i]) { up_idx = i; break; }
-            }
-            video_settings.set_choice(0, up_idx);
+            if (video_settings.row_count() == 0 || video_compare_rows != app.w_video_compare)
+                rebuild_video_settings(app.w_video_compare);
+            video_settings.set_bounds({area.x, area.y + 128, area.w, area.h - 138});
+            video_settings.row(0)->text = upscaling::summary(prefs.video_upscaler, italian());
             video_settings.set_slider(1, static_cast<float>(prefs.video_sharpening));
-            static constexpr const char* kCompareIds[] = {
-                "none", "off", "lanczos", "fsr1", "fsrcnnx",
-                "a4k_restore_fsr1", "a4k_restore_lanczos",
-                "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
-                "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
-                "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
-                "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
-            };
-            int cmp_idx = 0;
-            for (int i = 0; i < int(std::size(kCompareIds)); ++i) {
-                if (app.w_video_compare == kCompareIds[i]) { cmp_idx = i; break; }
+            if (app.w_video_compare) {
+                video_settings.row(10)->text = upscaling::summary(app.w_video_left, italian());
+                video_settings.row(11)->text = upscaling::summary(app.w_video_right, italian());
+                video_settings.set_slider(3, static_cast<float>(app.w_video_split_pct));
             }
-            video_settings.set_choice(2, cmp_idx);
-            video_settings.set_slider(3, static_cast<float>(app.w_video_split_pct));
             static constexpr const char* kDebandIds[] = {"off", "low", "medium", "high"};
             int deb_idx = 0;
             for (int i = 0; i < int(std::size(kDebandIds)); ++i) {
@@ -2154,33 +2189,31 @@ struct HomeUi::Impl {
             video_settings.set_slider(7, static_cast<float>(prefs.video_contrast));
             video_settings.set_slider(8, static_cast<float>(prefs.video_saturation));
             video_settings.set_slider(9, static_cast<float>(prefs.video_gamma));
-            video_settings.set_active(app.m_col == 3 && delay_focus <= 0);
-            video_settings.style.highlight.kind = app.m_col == 3 && delay_focus <= 0
+            video_settings.set_slider(14, static_cast<float>(prefs.audio_delay_ms));
+            video_settings.set_choice(15, app.w_sleep_timer_mode);
+            video_settings.set_active(app.m_col == 3);
+            video_settings.style.highlight.kind = app.m_col == 3
                                                 ? ui::HighlightKind::ring : ui::HighlightKind::none;
-        } else if (tracks.is_open()) tracks.close(pending);
+        } else {
+            last_tracks_tab = -1;
+            if (tracks.is_open()) tracks.close(pending);
+        }
     }
 
-    void rebuild_video_settings() {
+    void rebuild_video_settings(bool compare) {
+        const int focus = video_settings.focus_id();
+        video_compare_rows = compare;
         video_settings.clear();
-        video_settings.add_choice(0, "Upscaler", {
-            tr("Disattivato", "Off"), "Lanczos-2", "FSR 1.0", "FSRCNNX x2",
-            "A4K Restore + FSR 1.0", "A4K Restore + Lanczos-2",
-            "Anime4K A (Fast)", "Anime4K B (Fast)", "Anime4K C (Fast)",
-            "Anime4K A+A (Fast)", "Anime4K B+B (Fast)", "Anime4K C+A (Fast)",
-            "Anime4K A (HQ)", "Anime4K B (HQ)", "Anime4K C (HQ)",
-            "Anime4K A+A (HQ)", "Anime4K B+B (HQ)", "Anime4K C+A (HQ)"
-        }, 0);
+        video_settings.add_action(0, tr("Livelli di upscaling", "Upscaling layers")).chevron = true;
         video_settings.add_slider(1, tr("Nitidezza (CAS)", "Sharpening (CAS)"), 0, 0, 100, 10).unit = " %";
-        video_settings.add_choice(2, tr("Confronto diviso", "Split compare"), {
-            tr("Disattivato", "Off"), tr("Originale", "Original"),
-            "Lanczos-2", "AMD FSR 1.0", "FSRCNNX x2",
-            "A4K Restore + FSR 1.0", "A4K Restore + Lanczos-2",
-            "Anime4K A (Fast)", "Anime4K B (Fast)", "Anime4K C (Fast)",
-            "Anime4K A+A (Fast)", "Anime4K B+B (Fast)", "Anime4K C+A (Fast)",
-            "Anime4K A (HQ)", "Anime4K B (HQ)", "Anime4K C (HQ)",
-            "Anime4K A+A (HQ)", "Anime4K B+B (HQ)", "Anime4K C+A (HQ)"
-        }, 0);
-        video_settings.add_slider(3, tr("Posizione divisione", "Split position"), 50, 10, 90, 5).unit = " %";
+        video_settings.add_toggle(2, tr("Confronto affiancato", "Split-screen comparison"), compare);
+        if (compare) {
+            video_settings.add_action(10, tr("Livelli a sinistra", "Left comparison layers")).chevron = true;
+            video_settings.add_action(11, tr("Livelli a destra", "Right comparison layers")).chevron = true;
+            video_settings.add_slider(3, tr("Posizione divisione", "Split position"), 50, 10, 90, 5).unit = " %";
+            video_settings.add_action(12, tr("Salva i livelli a sinistra", "Save left as current"));
+            video_settings.add_action(13, tr("Salva i livelli a destra", "Save right as current"));
+        }
         video_settings.add_choice(4, tr("Debanding", "Debanding"), {
             tr("Disattivato", "Off"), tr("Basso", "Low"), tr("Medio", "Medium"), tr("Alto", "High")
         }, 0);
@@ -2191,7 +2224,13 @@ struct HomeUi::Impl {
         video_settings.add_slider(7, tr("Contrasto", "Contrast"), 100, 50, 150, 5).unit = " %";
         video_settings.add_slider(8, tr("Saturazione", "Saturation"), 100, 0, 200, 5).unit = " %";
         video_settings.add_slider(9, tr("Gamma", "Gamma"), 100, 50, 150, 5).unit = " %";
+        video_settings.add_slider(14, tr("Ritardo audio", "Audio delay"), 0, -5000, 5000, 50).unit = " ms";
+        video_settings.add_choice(15, tr("Timer di spegnimento", "Sleep timer"), {
+            tr("Disattivato", "Off"), tr("15 minuti", "15 minutes"), tr("30 minuti", "30 minutes"),
+            tr("60 minuti", "60 minutes"), tr("90 minuti", "90 minutes"), tr("Fine episodio", "End of episode")
+        }, 0);
         video_settings.enter();
+        if (video_settings.row(focus)) video_settings.focus_row(focus);
     }
 
     void rebuild_sub_settings() {
@@ -2220,15 +2259,17 @@ struct HomeUi::Impl {
         const bool startup_revealed = startup_was_visible && !startup_visible && app.view == "home";
         startup_was_visible = startup_visible;
         dt = std::clamp(std::isfinite(dt) ? dt : 0.0f, 0.0f, .05f);
+        input_dt = dt;
         time += dt;
-        delay_focus = std::max(0.0f, delay_focus - dt);
         const bool language_changed = last_language != app.ui_language;
-        if (language_changed || nav.tabs().empty()) {
-            std::vector<ui::TabItem> entries(5);
-            const std::array<const char*, 5> it{{"Home", "Scopri", "Libreria", "Download", "Impostazioni"}};
-            const std::array<const char*, 5> en{{"Home", "Discover", "Library", "Downloads", "Settings"}};
+        if (language_changed || nav.tabs().size() != 6) {
+            std::vector<ui::TabItem> entries(6);
+            const std::array<const char*, 6> it{{"Home", "Cerca", "Scopri", "Libreria", "Download", "Impostazioni"}};
+            const std::array<const char*, 6> en{{"Home", "Search", "Discover", "Library", "Downloads", "Settings"}};
             for (std::size_t i = 0; i < entries.size(); ++i) entries[i].label = italian() ? it[i] : en[i];
             nav.set_tabs(std::move(entries));
+        }
+        if (language_changed || track_tabs.tabs().empty()) {
             std::vector<ui::TabItem> tabs(4);
             tabs[0].label = "Audio";
             tabs[1].label = tr("Sottotitoli", "Subtitles");
@@ -2236,7 +2277,7 @@ struct HomeUi::Impl {
             tabs[3].label = "Video";
             track_tabs.set_tabs(std::move(tabs));
             rebuild_sub_settings();
-            rebuild_video_settings();
+            rebuild_video_settings(app.w_video_compare);
             last_language = app.ui_language;
         }
         apply_theme(app.ui_high_contrast, app.ui_reduced_motion);
@@ -2254,8 +2295,8 @@ struct HomeUi::Impl {
             else { download_lift.snap(0); download_panel_transition.hide(); download_open_id.clear(); }
             last_view = app.view;
         }
-        nav.set_active(app.nav_sel, false);
-        nav.set_focused(false);
+        nav.set_active(app.zone == "nav" ? section_focus : app.section_index(), false);
+        nav.set_focused(app.zone == "nav" && !modal(app));
         search.label = app.view == "search" && !app.search_query.empty()
                      ? app.search_query : tr("Cerca film e serie", "Search movies and series");
         search.set_active(app.zone == "searchbox" && !modal(app) && app.view == "search");
@@ -2365,6 +2406,13 @@ struct HomeUi::Impl {
         media.title = app.w_title;
         media.artist = app.w_subtitle;
         media.set_duration(seconds(app.w_duration));
+        if (app.w_chapters.size() != media_chapter_count) {
+            std::vector<ui::MediaChapter> marks;
+            for (const auto& chapter : app.w_chapters)
+                marks.push_back({static_cast<float>(chapter.start), chapter.title});
+            media.set_chapters(std::move(marks));
+            media_chapter_count = app.w_chapters.size();
+        }
         const float seek_limit = partial_seek_limit(app);
         const float position = seconds(app.w_time);
         media.set_position(seek_limit >= 0 ? std::min(position, seek_limit) : position, seek_limit >= 0);
@@ -2372,6 +2420,8 @@ struct HomeUi::Impl {
         // full timeline, and clear the partial highlight when the file ends.
         media.set_buffered(seek_limit >= 0 ? seek_limit : 0.0f);
         media.set_playing(!app.w_paused);
+        media.style.show_next = app.watching_series();
+        if (!app.watching() || !app.info_visible) transport_row_focused = false;
         media.set_active(!app.menu_visible);
         media.style.seek_step = static_cast<float>(app.settings().seek_seconds);
         media.style.seek_max = media.style.seek_step;
@@ -2408,13 +2458,19 @@ struct HomeUi::Impl {
         row_scroll.update(dt, omega);
         page_enter.update(dt, omega);
         watch_alpha.update(dt, 14);
+        {
+            const float dim_target = app.w_oled_dimmed ? 0.88f : 0.0f;
+            const float rate = app.ui_reduced_motion ? 60.0f : (app.w_oled_dimmed ? 1.6f : 10.0f);
+            dimmer_alpha += (dim_target - dimmer_alpha) * std::min(1.0f, dt * rate);
+            if (std::fabs(dim_target - dimmer_alpha) < 0.002f) dimmer_alpha = dim_target;
+        }
         next_enter = app.next_episode_visible ? std::min(1.0f, next_enter + dt / (app.ui_reduced_motion ? .08f : .22f)) : 0;
         next_play.update(dt); next_ignore.update(dt); next_countdown.update(dt);
         nav.update(dt); search.update(dt); filters.update(dt);
         grid.update(dt); addon_grid.update(dt); settings.update(dt); downloads.update(dt);
         download_wheel.update(dt); download_seasons.update(dt); download_panel_transition.update(dt);
         directories.update(dt); directory_path.update(dt); directory_spinner.update(dt); directory_move.update(dt);
-        season.update(dt); detail_library.update(dt); sources.update(dt); episodes.update(dt); streams.update(dt);
+        season.update(dt); sources.update(dt); episodes.update(dt); streams.update(dt);
         choices.update(dt); audio.update(dt); subtitles.update(dt);
         track_tabs.update(dt); subtitle_delay.update(dt); sub_settings.update(dt); video_settings.update(dt); media.update(dt);
         work.update(dt); launch_work.update(dt); spinner.update(dt); launch_spinner.update(dt);
@@ -2430,6 +2486,23 @@ struct HomeUi::Impl {
 
     void handle(App& app, const InputFrame& input_frame, Feedback& feedback) {
         if (model != &app) update(app, 0);
+        if (app.view != "detail" || app.d_zone != "streams" || app.d_pick_res || modal(app))
+            source_tab_focus = -1;
+        const bool hold_to_seek = app.watching() && !app.menu_visible && !app.launch_visible &&
+                                  !app.next_episode_visible && !app.w_oled_dimmed && !app.dd_visible &&
+                                  !input_frame.focus_lost && !input_frame.intercepted &&
+                                  !input_frame.is_pressed(Action::back) && !input_frame.is_pressed(Action::menu);
+        const int shoulder_step = shoulder_seek_hold.step(hold_to_seek ? input_frame : InputFrame{}, input_dt);
+        const bool repeat_shoulder = shoulder_step != 0 && shoulder_seek_hold.repeating();
+        const bool directional_seek = hold_to_seek && !transport_row_focused &&
+            (input_frame.nav == Direction::left || input_frame.nav == Direction::right);
+        if (!hold_to_seek) seek_direction = Direction::none;
+        if (directional_seek) {
+            if (!input_frame.nav_repeat || input_frame.nav != seek_direction || time - last_seek_step > .45f)
+                seek_hold_started = time;
+            seek_direction = input_frame.nav;
+            last_seek_step = time;
+        }
         AudioScope volume{feedback, feedback.cues.size(),
             app.ui_sounds ? std::clamp(static_cast<float>(app.ui_sound_volume) / 100.0f, 0.0f, 1.0f) : 0.0f};
         feedback.cues.insert(feedback.cues.end(), pending.cues.begin(), pending.cues.end());
@@ -2505,6 +2578,31 @@ struct HomeUi::Impl {
 
         if (app.input_visible_) {
             if (!last_input) sync_overlays(app);
+            if (app.system_keyboard_visible) return;
+#ifdef PLATFORM_PS5
+            if (app.input_title == "Search") {
+                if (keyboard_text_focused) {
+                    if (input_frame.is_pressed(Action::back)) app.cancel_input();
+                    else if (input_frame.is_pressed(keyboard.style.bindings.done)) {
+                        feedback.play(hui::audio::Cue::select);
+                        app.input_submit();
+                    }
+                    else if (input_frame.is_pressed(Action::confirm)) app.input_requests_system_keyboard = true;
+                    else if (input_frame.nav == Direction::left) input.move_caret(-1);
+                    else if (input_frame.nav == Direction::right) input.move_caret(1);
+                    else if (input_frame.nav == Direction::down) {
+                        keyboard_text_focused = false;
+                        feedback.play(hui::audio::Cue::focus);
+                    }
+                    return;
+                }
+                if (input_frame.nav == Direction::up && keyboard.focus_row() == 0) {
+                    keyboard_text_focused = true;
+                    feedback.play(hui::audio::Cue::focus);
+                    return;
+                }
+            }
+#endif
             keyboard.set_length(input.length());
             const Event event = keyboard.handle(input_frame, feedback);
             app.replace_input(input.text());
@@ -2540,17 +2638,38 @@ struct HomeUi::Impl {
         }
         if (app.watching()) {
             if (app.menu_visible) {
-                if (input_frame.is_pressed(Action::jump_prev) || input_frame.is_pressed(Action::jump_next)) {
+                const bool at_top = (app.m_col == 0 && app.m_audio_sel == 0) ||
+                    (app.m_col == 1 && subtitle_delay_focused) ||
+                    (app.m_col == 2 && sub_settings.focus_id() == 0) ||
+                    (app.m_col == 3 && video_settings.focus_id() == 0);
+                if (input_frame.nav == Direction::up && at_top && !track_tabs_focused) {
+                    track_tabs_focused = true;
+                    track_tabs.set_focused(true);
+                    feedback.play(hui::audio::Cue::focus);
+                    return;
+                }
+                if (track_tabs_focused && !input_frame.is_pressed(Action::back) &&
+                    !input_frame.is_pressed(Action::menu)) {
+                    if (input_frame.nav == Direction::left || input_frame.nav == Direction::right) {
+                        app.on_button(input_frame.nav == Direction::left ? Btn::L1 : Btn::R1);
+                        feedback.play(hui::audio::Cue::tab);
+                        return;
+                    }
+                    if (input_frame.nav == Direction::down || input_frame.is_pressed(Action::confirm)) {
+                        track_tabs_focused = false;
+                        track_tabs.set_focused(false);
+                        feedback.play(hui::audio::Cue::focus);
+                        return;
+                    }
+                }
+                if (app.m_col == 1 && (input_frame.is_pressed(Action::jump_prev) || input_frame.is_pressed(Action::jump_next))) {
                     InputFrame step;
                     step.nav = input_frame.is_pressed(Action::jump_prev) ? Direction::left : Direction::right;
                     subtitle_delay.handle(step, feedback);
-                    delay_focus = 1.4f;
                 } else if (input_frame.is_pressed(Action::page_prev) || input_frame.is_pressed(Action::page_next)) {
                     const int direction = input_frame.is_pressed(Action::page_prev) ? -1 : 1;
                     track_tabs.step(direction, input_frame, feedback);
-                    delay_focus = 0;
                 } else if (app.m_col == 2) {
-                    delay_focus = 0;
                     const Event event = sub_settings.handle(input_frame, feedback);
                     if (event == Event::changed) {
                         const int id = sub_settings.changed_id();
@@ -2564,13 +2683,20 @@ struct HomeUi::Impl {
                     }
                     if (input_frame.nav != Direction::none || input_frame.is_pressed(Action::confirm)) return;
                 } else if (app.m_col == 3) {
-                    delay_focus = 0;
                     const Event event = video_settings.handle(input_frame, feedback);
-                    if (event == Event::changed) {
+                    if (event == Event::activated) {
+                        using Target = App::UpscalingTarget;
+                        switch (video_settings.changed_id()) {
+                        case 0: app.open_upscaling_editor(Target::Current); break;
+                        case 10: app.open_upscaling_editor(Target::Left); break;
+                        case 11: app.open_upscaling_editor(Target::Right); break;
+                        case 12: app.apply_comparison(Target::Left); break;
+                        case 13: app.apply_comparison(Target::Right); break;
+                        }
+                    } else if (event == Event::changed) {
                         const int id = video_settings.changed_id();
-                        if (id == 0) app.set_video_setting("video_upscaler", static_cast<float>(video_settings.choice_index(0)));
-                        else if (id == 1) app.set_video_setting("video_sharpening", video_settings.slider_value(1));
-                        else if (id == 2) app.set_video_setting("video_compare", static_cast<float>(video_settings.choice_index(2)));
+                        if (id == 1) app.set_video_setting("video_sharpening", video_settings.slider_value(1));
+                        else if (id == 2) app.toggle_video_compare();
                         else if (id == 3) app.set_video_setting("video_split_pct", video_settings.slider_value(3));
                         else if (id == 4) app.set_video_setting("video_deband", static_cast<float>(video_settings.choice_index(4)));
                         else if (id == 5) app.set_video_setting("video_aspect", static_cast<float>(video_settings.choice_index(5)));
@@ -2578,17 +2704,61 @@ struct HomeUi::Impl {
                         else if (id == 7) app.set_video_setting("video_contrast", video_settings.slider_value(7));
                         else if (id == 8) app.set_video_setting("video_saturation", video_settings.slider_value(8));
                         else if (id == 9) app.set_video_setting("video_gamma", video_settings.slider_value(9));
+                        else if (id == 14) app.set_audio_delay_ms(int(std::lround(video_settings.slider_value(14))));
+                        else if (id == 15) app.set_sleep_timer_mode(video_settings.choice_index(15));
                     }
                     if (input_frame.nav != Direction::none || input_frame.is_pressed(Action::confirm)) return;
+                } else if (app.m_col == 1 && subtitle_delay_focused) {
+                    if (input_frame.nav == Direction::down && !app.m_subs.empty()) {
+                        subtitle_delay_focused = false;
+                        feedback.play(hui::audio::Cue::focus);
+                        return;
+                    }
+                    if (input_frame.nav == Direction::left || input_frame.nav == Direction::right) {
+                        subtitle_delay.handle(input_frame, feedback);
+                        app.on_button(input_frame.nav == Direction::left ? Btn::L2 : Btn::R2);
+                        return;
+                    }
+                    if (input_frame.is_pressed(Action::confirm)) return;
+                } else if (app.m_col == 1 && app.m_sub_sel == 0 && input_frame.nav == Direction::up) {
+                    subtitle_delay_focused = true;
+                    feedback.play(hui::audio::Cue::focus);
+                    return;
                 } else if (input_frame.nav == Direction::left || input_frame.nav == Direction::right) {
                     const int direction = input_frame.nav == Direction::left ? -1 : 1;
                     track_tabs.step(direction, input_frame, feedback);
-                    delay_focus = 0;
                 } else {
-                    delay_focus = 0;
                     (app.m_col == 0 ? audio : subtitles).handle(input_frame, feedback);
                 }
             } else {
+                track_tabs_focused = false;
+                track_tabs.set_focused(false);
+                if (input_frame.nav == Direction::down && !transport_row_focused) {
+                    app.on_button(Btn::Down);
+                    transport_row_focused = true;
+                    media.set_focus(ui::MediaControl::play);
+                    feedback.play(hui::audio::Cue::focus);
+                    return;
+                }
+                if (transport_row_focused &&
+                    (input_frame.nav != Direction::none || input_frame.is_pressed(Action::confirm))) {
+                    app.on_button(Btn::Up);  // keep the transport visible while navigating it
+                    if (input_frame.nav == Direction::up) {
+                        transport_row_focused = false;
+                        media.set_focus(ui::MediaControl::scrubber);
+                        feedback.play(hui::audio::Cue::focus);
+                    } else {
+                        media.handle(input_frame, feedback);
+                        switch (media.command()) {
+                        case ui::MediaCommand::play:
+                        case ui::MediaCommand::pause: app.on_button(Btn::Cross); break;
+                        case ui::MediaCommand::next: app.offer_next_episode(); break;
+                        case ui::MediaCommand::settings: app.on_button(Btn::Options); break;
+                        default: break;
+                        }
+                    }
+                    return;
+                }
                 InputFrame transport = input_frame;
                 // The established player mapping is direct: horizontal means
                 // seek, Cross means pause. MediaControls visualises that same
@@ -2605,38 +2775,93 @@ struct HomeUi::Impl {
                 if (seek_limit >= 0)
                     media.set_position(std::min(media.position(), seek_limit), true);
             }
-            forward_input(app, input_frame);
+            const int stick_multiplier = std::min(app.settings().max_stick_seek_multiplier,
+                                                  1 << static_cast<int>(std::clamp(time - seek_hold_started, 0.0f, 5.0f)));
+            const bool accelerated_seek = directional_seek && input_frame.nav_repeat && stick_multiplier > 1;
+            if (accelerated_seek) {
+                InputFrame actions = input_frame;
+                actions.nav = Direction::none;
+                forward_input(app, actions);
+                app.seek_playback_steps(input_frame.nav == Direction::left ? -stick_multiplier : stick_multiplier);
+            } else forward_input(app, input_frame);
+            if (repeat_shoulder) app.on_button(shoulder_step < 0 ? Btn::L1 : Btn::R1);
             if (feedback.cues.size() == before && input_frame.is_pressed(Action::back))
                 feedback.play(hui::audio::Cue::back);
             return;
         }
 
-        // Top sections are display-only. The application routes L1/R1; a
-        // directional boundary keeps its current content rather than creating
-        // a second, competing navigation layer.
-        if (app.zone == "nav") app.zone = "content";
+        // The header is reachable with arrows and Select as well as L1/R1.
+        if (app.zone == "nav") {
+            if (input_frame.is_pressed(Action::confirm)) {
+                if (section_focus == app.section_index()) app.zone = section_return_zone;
+                else app.select_section(section_focus);
+                feedback.play(hui::audio::Cue::select);
+            } else if (input_frame.nav == Direction::down || input_frame.is_pressed(Action::back)) {
+                app.zone = section_return_zone;
+            } else if (input_frame.nav == Direction::left || input_frame.nav == Direction::right) {
+                const int step = input_frame.nav == Direction::left ? -1 : 1;
+                section_focus = std::clamp(section_focus + step, 0, int(nav.tabs().size()) - 1);
+                feedback.play(hui::audio::Cue::focus);
+            } else if (input_frame.is_pressed(Action::page_prev) || input_frame.is_pressed(Action::page_next) ||
+                       input_frame.is_pressed(Action::north)) {
+                app.zone = section_return_zone;
+                forward_input(app, input_frame);
+            }
+            return;
+        }
+        if (input_frame.nav == Direction::up && !input_frame.nav_repeat &&
+            ((app.view == "home" && app.home_row == 0) ||
+             (app.view == "search" && app.zone == "searchbox") ||
+             ((app.view == "discover" || app.view == "library") && app.zone == "filters") ||
+             (app.view == "downloads" && app.download_series_id.empty() && app.download_group_sel == 0) ||
+             (app.view == "settings" && app.s_sel == 0))) {
+            section_focus = app.section_index();
+            section_return_zone = app.zone;
+            app.zone = "nav";
+            feedback.play(hui::audio::Cue::focus);
+            return;
+        }
 
         if (app.view == "detail") {
-            if (app.d_library_focus) {
-                detail_library.handle(input_frame, feedback);
-            } else {
-                if (app.d_zone == "streams" && input_frame.is_pressed(Action::north) && !app.d_streams.empty()) {
-                    const auto& selected = app.d_streams[static_cast<std::size_t>(bounded(app.d_stream_sel, app.d_streams.size()))];
-                    source_info.set_title(tr("Dettagli fonte", "Source details"));
-                    std::vector<ui::TextBlock> blocks;
-                    blocks.push_back(ui::TextBlock::heading(provider_text(selected.name), 2));
-                    if (!selected.addon.empty()) blocks.push_back(ui::TextBlock::key_value("Add-on", selected.addon));
-                    blocks.push_back(ui::TextBlock::divider());
-                    blocks.push_back(ui::TextBlock::paragraph(provider_text(selected.desc)));
-                    source_text.set_content(std::move(blocks));
-                    source_text.scroll_to(0, true);
-                    source_info.open(feedback);
-                    place(source_text, source_info.content_rect());
-                    return;
+            if (source_tab_focus >= 0) {
+                if (input_frame.is_pressed(Action::confirm)) {
+                    app.detail_select_source(source_tab_focus);
+                    source_tab_focus = -1;
+                    feedback.play(hui::audio::Cue::select);
+                } else if (input_frame.nav == Direction::down || input_frame.is_pressed(Action::back)) {
+                    source_tab_focus = -1;
+                } else if (input_frame.nav == Direction::left || input_frame.nav == Direction::right) {
+                    const int step = input_frame.nav == Direction::left ? -1 : 1;
+                    source_tab_focus = bounded(source_tab_focus + step, app.d_sources.size());
+                    feedback.play(hui::audio::Cue::focus);
+                } else if (input_frame.is_pressed(Action::page_prev) || input_frame.is_pressed(Action::page_next)) {
+                    source_tab_focus = -1;
+                    forward_input(app, input_frame);
                 }
-                if (app.d_zone == "episodes" || app.d_zone == "seasons") episodes.handle(input_frame, feedback);
-                else streams.handle(input_frame, feedback);
+                return;
             }
+            if (app.d_zone == "streams" && !app.d_pick_res && app.d_sources.size() > 1 &&
+                app.d_stream_sel == 0 && input_frame.nav == Direction::up && !input_frame.nav_repeat) {
+                source_tab_focus = app.d_source_sel;
+                feedback.play(hui::audio::Cue::focus);
+                return;
+            }
+            if (app.d_zone == "streams" && input_frame.is_pressed(Action::north) && !app.d_streams.empty()) {
+                const auto& selected = app.d_streams[static_cast<std::size_t>(bounded(app.d_stream_sel, app.d_streams.size()))];
+                source_info.set_title(tr("Dettagli fonte", "Source details"));
+                std::vector<ui::TextBlock> blocks;
+                blocks.push_back(ui::TextBlock::heading(provider_text(selected.name), 2));
+                if (!selected.addon.empty()) blocks.push_back(ui::TextBlock::key_value("Add-on", selected.addon));
+                blocks.push_back(ui::TextBlock::divider());
+                blocks.push_back(ui::TextBlock::paragraph(provider_text(selected.desc)));
+                source_text.set_content(std::move(blocks));
+                source_text.scroll_to(0, true);
+                source_info.open(feedback);
+                place(source_text, source_info.content_rect());
+                return;
+            }
+            if (app.d_zone == "episodes" || app.d_zone == "seasons") episodes.handle(input_frame, feedback);
+            else streams.handle(input_frame, feedback);
         } else if (app.zone == "searchbox") search.handle(input_frame, feedback);
         else if (app.zone == "filters") filters.handle(input_frame, feedback);
         else if (app.view == "home" || app.view == "search") {
@@ -2674,6 +2899,12 @@ struct HomeUi::Impl {
                 return;
             }
             const Event event = settings.handle(input_frame, feedback);
+            if (event == Event::activated && app.s_sel >= 0 && app.s_sel < static_cast<int>(app.s_rows.size()) &&
+                app.s_rows[app.s_sel].id == "seeking") {
+                seeking_expanded = !seeking_expanded;
+                sync_settings(app);
+                return;
+            }
             if ((event == Event::moved || event == Event::refused) &&
                 (input_frame.nav == Direction::up || input_frame.nav == Direction::down)) {
                 if (settings.focus_id() >= 0) app.s_sel = settings.focus_id();
@@ -2695,7 +2926,6 @@ struct HomeUi::Impl {
                 settings.uses_horizontal()) return;
         }
         forward_input(app, input_frame);
-        if (app.zone == "nav") app.zone = "content";
         if (app.zone == "searchbox" && app.view != "search" && app.view != "detail") app.zone = "content";
         if (feedback.cues.size() == before) {
             if (input_frame.is_pressed(Action::back)) feedback.play(hui::audio::Cue::back);
@@ -2735,7 +2965,6 @@ struct HomeUi::Impl {
         else if (app.view == "addons")
             text(c, c.fonts.semibold, tr("Impostazioni / Add-on", "Settings / Add-ons"), 196, 105, 26, theme.text, 1040);
         else if (app.view != "detail") nav.draw(c);
-        if (app.view == "search") search.draw(c);
         text(c, c.fonts.regular, app.clock, kRight, app.date.empty() ? 107.0f : 89.0f,
              27, theme.text, 160, gfx::Align::right);
         text(c, c.fonts.regular, app.date, kRight, 121, 21, theme.text_muted, 550, gfx::Align::right);
@@ -3150,8 +3379,7 @@ struct HomeUi::Impl {
             const float title_size = app.d_name.size() > 48 ? 49.0f : 61.0f;
             text(c, c.fonts.semibold, app.d_name, kLeft, 252, title_size, theme.text, kWidth - 452);
         }
-        detail_library.draw(c);
-        paint_metadata(c, app.d_year, app.d_runtime, app.d_imdb, app.d_genres, kLeft, 314, 1500);
+        paint_metadata(c, app.d_year, app.d_runtime, app.d_imdb, app.d_genres, kLeft, 314, kWidth);
         const float copy_width = app.d_series ? 1510.0f : 824.0f;
         if (app.d_series && app.d_zone != "streams") {
             if (!app.d_episodes.empty()) {
@@ -3286,14 +3514,17 @@ struct HomeUi::Impl {
                     area.x + 18, area.y + 139, 27, area.w - 36, 36, theme.text_muted, 3);
             } else audio.draw(c);
         } else if (model->m_col == 1) {
+            subtitle_delay.draw(c);
+            c.list.line(area.x, area.y + 201, area.x + area.w, area.y + 201, 1, theme.outline);
             subtitles.draw(c);
         } else if (model->m_col == 2) {
             sub_settings.draw(c);
         } else {
+            text(c, c.fonts.regular, tr("Il debanding precede i livelli di upscaling, seguiti dalla nitidezza CAS.",
+                                      "Debanding runs before the upscaling layers, then CAS sharpening."),
+                 area.x + 16, area.y + 101, 21, theme.text_muted, area.w - 32);
             video_settings.draw(c);
         }
-        c.list.line(area.x, area.y + area.h - 134, area.x + area.w, area.y + area.h - 134, 1, theme.outline);
-        subtitle_delay.draw(c);
     }
     const ui::FontRef& caption_face(const Canvas& c, const App& app, const std::string& value) const {
         const auto& chosen = app.settings().sub_font == "serif" && subtitle_serif.font ? subtitle_serif
@@ -3377,6 +3608,19 @@ struct HomeUi::Impl {
             ? std::min(762.0f, target) : target;
         paint_caption(c, app, sub_text, 960, bottom, 1600);
     }
+    static bool skip_prompt_visible(const App& app) {
+        return app.watching() && !app.w_skip_label.empty() && !app.menu_visible && !app.next_episode_visible &&
+               !app.launch_visible;
+    }
+    void paint_skip_prompt(Canvas& c, const App& app) const {
+        if (!skip_prompt_visible(app)) return;
+        const std::string label = plain_text(app.w_skip_label);
+        const float width = std::min(420.0f, c.fonts.semibold.measure(label, 26) + 100);
+        const Rect pill{1824 - width, 724, width, 56};
+        ui::draw_overlay_panel(c, theme, pill, true, .58f, 28);
+        c.list.triangle({pill.x + 24, pill.y + 18, 22, 20}, theme.text, 2.5f);
+        text(c, c.fonts.semibold, label, pill.x + 62, pill.y + 37, 26, theme.text, width - 82);
+    }
     void paint_playback_bar(Canvas& c, const App& app) const {
         if (watch_alpha.value <= .001f || app.menu_visible || app.launch_visible || app.next_episode_visible) return;
         c.list.push_opacity(watch_alpha.value);
@@ -3385,16 +3629,31 @@ struct HomeUi::Impl {
         constexpr Rect panel{96, 800, 1728, 252};
         ui::draw_overlay_panel(c, theme, panel, true, .46f, 24);
         media.draw(c);
+        if (transport_row_focused) {
+            const auto focus = media.focus();
+            const char* label = focus == ui::MediaControl::next ? tr("Episodio successivo", "Next episode") :
+                focus == ui::MediaControl::settings ? tr("Impostazioni di riproduzione", "Playback settings") :
+                nullptr;
+            if (label) text(c, c.fonts.regular, label, 1794, 922, 23, theme.text, 430, gfx::Align::right);
+        }
         c.list.rounded_rect({126, 973, 1668, 1}, 0, theme.text.with_alpha(.12f));
-        const std::string seek = std::to_string(app.settings().seek_seconds) + " s";
+        if (!app.w_sleep_status.empty())
+            text(c, c.fonts.semibold, plain_text(app.w_sleep_status), 1794, 780, 21, theme.text_muted, 420, gfx::Align::right);
+        const std::string navigation = transport_row_focused
+            ? tr("← → Sposta  ·  ↑ Cerca", "← → Move  ·  ↑ Seek")
+            : std::to_string(app.settings().seek_seconds) + " s" + tr("  ·  ↓ Controlli", "  ·  ↓ Controls");
+        const char* confirm = transport_row_focused ? tr("Seleziona", "Select") :
+            app.w_paused ? tr("Riprendi", "Resume") : tr("Pausa", "Pause");
+        const char* volume = app.settings().samsung_tv_address.empty() ? "Volume ↑ / ↓" :
+            tr("Volume ↑ / ↓  ·  R3 Silenzia", "Volume ↑ / ↓  ·  R3 Mute");
         const int shoulder_seconds = app.settings().shoulder_seek_seconds;
         const std::string shoulder = shoulder_seconds < 60 ? std::to_string(shoulder_seconds) + " s"
             : std::to_string(shoulder_seconds / 60) + " min" +
               (shoulder_seconds % 60 ? " " + std::to_string(shoulder_seconds % 60) + " s" : "");
-        hint_row(c, theme, {{ui::Button::cross, app.w_paused ? tr("Riprendi", "Resume") : tr("Pausa", "Pause")},
-                            {ui::Button::dpad, seek.c_str()},
+        hint_row(c, theme, {{ui::Button::cross, confirm},
+                            {ui::Button::dpad, navigation.c_str()},
                             {ui::Button::options, tr("Audio / sottotitoli", "Audio / subtitles")},
-                            {ui::Button::right_stick, tr("Volume ↑ / ↓", "Volume ↑ / ↓")},
+                            {ui::Button::right_stick, volume},
                             {ui::Button::circle, tr("Nascondi", "Hide")},
                             {ui::Button::l1, shoulder.c_str(), ui::Button::r1}}, 1011, 126, 1668);
         c.list.pop_opacity();
@@ -3406,6 +3665,15 @@ struct HomeUi::Impl {
         // A small opaque overlay needs no extra video readback or blur pass.
         c.list.rounded_rect(panel, 18, Color::rgb(0x0b0912, .90f));
         icon(c, {1320, 94, 32, 32}, 6, theme.text);
+        if (app.w_tv_volume_action) {
+            text(c, c.fonts.semibold, "Samsung TV", 1366, 119, 25, theme.text, 426);
+            const auto key = *app.w_tv_volume_action;
+            const char* label = key == samsung_tv::Key::Up ? tr("Alza volume", "Volume up") :
+                key == samsung_tv::Key::Down ? tr("Abbassa volume", "Volume down") :
+                tr("Silenzia / riattiva", "Toggle mute");
+            ui::paragraph(c.list, c.fonts.regular, label, 1324, 165, 23, 472, 30, theme.text_muted, 2);
+            return;
+        }
         if (app.audio_passthrough_active()) {
             text(c, c.fonts.semibold, "Audio passthrough", 1366, 119, 25, theme.text, 426);
             ui::paragraph(c.list, c.fonts.regular,
@@ -3472,40 +3740,17 @@ struct HomeUi::Impl {
             ui::paragraph(c.list, c.fonts.mono, plain_text(app.w_stats), 120, 112,
                           22, 1142, 30, Color::rgb(0xf6f3fc), 3);
         }
-        if (app.w_video_compare != "none" && !app.launch_visible) {
-            auto preset_label = [&](const std::string& id) -> std::string {
-                if (id == "off") return tr("Originale", "Original");
-                if (id == "lanczos") return "Lanczos-2";
-                if (id == "fsr1") return "AMD FSR 1.0";
-                if (id == "fsrcnnx") return "FSRCNNX x2";
-                if (id == "a4k_restore_fsr1") return "A4K Restore + FSR 1.0";
-                if (id == "a4k_restore_lanczos") return "A4K Restore + Lanczos-2";
-                if (id == "a4k_a_fast") return "Anime4K A (Fast)";
-                if (id == "a4k_b_fast") return "Anime4K B (Fast)";
-                if (id == "a4k_c_fast") return "Anime4K C (Fast)";
-                if (id == "a4k_aa_fast") return "Anime4K A+A (Fast)";
-                if (id == "a4k_bb_fast") return "Anime4K B+B (Fast)";
-                if (id == "a4k_ca_fast") return "Anime4K C+A (Fast)";
-                if (id == "a4k_a_hq") return "Anime4K A (HQ)";
-                if (id == "a4k_b_hq") return "Anime4K B (HQ)";
-                if (id == "a4k_c_hq") return "Anime4K C (HQ)";
-                if (id == "a4k_aa_hq") return "Anime4K A+A (HQ)";
-                if (id == "a4k_bb_hq") return "Anime4K B+B (HQ)";
-                if (id == "a4k_ca_hq") return "Anime4K C+A (HQ)";
-                return id;
-            };
-            const std::string left_lbl = preset_label(app.w_video_compare);
-            std::string right_lbl = preset_label(app.settings().video_upscaler);
-            if (app.settings().video_sharpening > 0) {
-                right_lbl += " + CAS " + std::to_string(app.settings().video_sharpening) + "%";
-            }
-            const float split_x = kWidth * (float(app.w_video_split_pct) / 100.0f);
+        if (app.w_video_compare && !app.launch_visible) {
+            const std::string left_lbl = std::string(tr("Sinistra", "Left")) + " · " +
+                                         upscaling::summary(app.w_video_left, italian());
+            const std::string right_lbl = std::string(tr("Destra", "Right")) + " · " +
+                                          upscaling::summary(app.w_video_right, italian());
             const float pill_y = (app.ui_show_stats && !app.w_stats.empty() && !app.menu_visible) ? 204.0f : 44.0f;
             const float pill_h = 40.0f;
             const float left_w = std::clamp(float(left_lbl.size()) * 11.5f + 32.0f, 120.0f, 340.0f);
             const float right_w = std::clamp(float(right_lbl.size()) * 11.5f + 32.0f, 120.0f, 400.0f);
-            const float left_x = std::max(32.0f, split_x - left_w - 16.0f);
-            const float right_x = std::min(kWidth - right_w - 32.0f, split_x + 16.0f);
+            const float left_x = 32.0f;
+            const float right_x = kWidth - right_w - 32.0f;
 
             c.list.rounded_rect({left_x, pill_y, left_w, pill_h}, 12, Color::rgb(0x000000, .72f));
             text(c, c.fonts.semibold, left_lbl, left_x + 16, pill_y + 27, 20, theme.text, left_w - 32);
@@ -3560,6 +3805,10 @@ struct HomeUi::Impl {
                                     {ui::Button::l1, tr("Pagina", "Page"), ui::Button::r1}});
         } else if (source_info.is_open()) {
             hint_row(c, theme, {{dpad, tr("Scorri", "Scroll")}, {circle, tr("Chiudi", "Close")}});
+        } else if (app.input_visible_ && keyboard_text_focused) {
+            hint_row(c, theme, {{cross, tr("Tastiera PS5", "PS5 keyboard")},
+                                {dpad, tr("Sposta cursore", "Move caret")},
+                                {ui::Button::options, tr("Cerca", "Search")}, {circle, tr("Annulla", "Cancel")}});
         } else if (app.input_visible_) {
             hint_row(c, theme, {{cross, tr("Inserisci", "Type")}, {square, tr("Elimina", "Delete")},
                                 {triangle, tr("Spazio", "Space")}, {ui::Button::options, tr("Fine", "Done")},
@@ -3575,34 +3824,44 @@ struct HomeUi::Impl {
                 if (app.m_col == 2 || app.m_col == 3)
                     hint_row(c, theme, {{ui::Button::l1, tr("Schede", "Tabs"), ui::Button::r1},
                                         {dpad, tr("Regola", "Adjust")},
+                                        {circle, tr("Chiudi", "Close")}}, kFooter, 96, kWidth, true);
+                else if (app.m_col == 1)
+                    hint_row(c, theme, {{ui::Button::l1, tr("Schede", "Tabs"), ui::Button::r1},
+                                        {subtitle_delay_focused ? dpad : cross,
+                                         subtitle_delay_focused ? tr("Regola / Tracce", "Adjust / Tracks")
+                                                                : tr("Seleziona", "Select")},
                                         {ui::Button::l2, tr("Ritardo", "Delay"), ui::Button::r2},
                                         {circle, tr("Chiudi", "Close")}}, kFooter, 96, kWidth, true);
                 else
-                    hint_row(c, theme, {{ui::Button::l1, tr("Audio / sottotitoli", "Audio / subtitles"), ui::Button::r1},
+                    hint_row(c, theme, {{ui::Button::l1, tr("Schede", "Tabs"), ui::Button::r1},
                                         {cross, tr("Seleziona", "Select")},
-                                        {ui::Button::l2, tr("Ritardo", "Delay"), ui::Button::r2},
                                         {circle, tr("Chiudi", "Close")}}, kFooter, 96, kWidth, true);
             }
             // The ordinary playback legend is drawn inside the transport's
             // single glass panel by paint_playback_bar().
         } else if (app.view == "detail") {
-            if (app.d_library_focus)
-                hint_row(c, theme, {{cross, app.d_in_library
-                                         ? tr("Rimuovi dalla libreria", "Remove from library")
-                                         : tr("Aggiungi alla libreria", "Add to library")},
+            const char* library_action = app.d_in_library ? tr("Rimuovi dalla libreria", "Remove from library")
+                                                         : tr("Aggiungi alla libreria", "Add to library");
+            if (source_tab_focus >= 0)
+                hint_row(c, theme, {{dpad, tr("Sorgenti", "Sources")}, {cross, tr("Seleziona", "Select")},
                                     {circle, tr("Indietro", "Back")}});
             else if (app.d_series && app.d_zone != "streams")
                 hint_row(c, theme, {{cross, tr("Vedi fonti", "Show sources")},
                                     {ui::Button::l1, tr("Stagioni", "Seasons"), ui::Button::r1},
-                                    {triangle, tr("Segna visto", "Mark watched")}, {circle, tr("Indietro", "Back")}});
+                                    {triangle, tr("Segna visto", "Mark watched")},
+                                    {square, library_action}, {circle, tr("Indietro", "Back")}});
             else if (app.d_pick_res)
                 hint_row(c, theme, {{cross, tr("Scegli qualità", "Choose quality")}, {circle, tr("Indietro", "Back")}});
             else hint_row(c, theme, {{cross, tr("Riproduci", "Play")},
-                                     {square, tr("Scarica", "Download")},
+                                     {square, library_action},
                                      {ui::Button::l1, tr("Sorgenti", "Sources"), ui::Button::r1},
                                      {triangle, tr("Dettagli fonte", "Source details")},
                                      {ui::Button::options, tr("Qualità", "Quality")},
+                                     {ui::Button::right_stick, tr("Scarica", "Download")},
                                      {circle, tr("Indietro", "Back")}});
+        } else if (app.zone == "nav") {
+            hint_row(c, theme, {{dpad, tr("Sezioni", "Sections")}, {cross, tr("Seleziona", "Select")},
+                                {circle, tr("Indietro", "Back")}});
         } else if (app.zone == "searchbox") {
             hint_row(c, theme, {{cross, tr("Cerca", "Search")}, {dpad, tr("Naviga", "Navigate")},
                                 {circle, tr("Indietro", "Back")}});
@@ -3701,8 +3960,8 @@ struct HomeUi::Impl {
             c.list.push_transform(1, 0, 0, 0, app.ui_reduced_motion ? 0 : 12 * (1 - page_enter.value));
             if (app.view == "home") paint_shelves(c, app);
             else if (app.view == "search") {
-                paint_page_title(c, tr("Cerca", "Search"), app.search_query.empty() ?
-                    tr("Cerca tra i cataloghi dei tuoi add-on.", "Search your add-on catalogs.") : "\"" + app.search_query + "\"");
+                paint_page_title(c, tr("Cerca", "Search"), "");
+                search.draw(c);
                 paint_shelves(c, app);
             } else if (app.view == "discover") paint_discover(c, app);
             else if (app.view == "library") paint_library(c, app);
@@ -3721,9 +3980,12 @@ struct HomeUi::Impl {
         if (app.login_visible) { toasts.draw(c); paint_footer(c, app); return; }
         if (app.home_startup_visible()) return;
         paint_download_panel(c, app);
-        if (app.watching()) paint_playback_bar(c, app);
-        if (dropdown.visible()) dropdown.draw(c);
+        if (app.watching()) {
+            paint_playback_bar(c, app);
+            paint_skip_prompt(c, app);
+        }
         if (tracks.visible()) tracks.draw(c);
+        if (dropdown.visible()) dropdown.draw(c);
         if (source_info.visible()) source_info.draw(c);
         if (keyboard_sheet.visible()) keyboard_sheet.draw(c);
         if (dialog.visible()) dialog.draw(c);
@@ -3733,6 +3995,8 @@ struct HomeUi::Impl {
         if (directory_notice.visible()) directory_notice.draw(c);
         toasts.draw(c);
         paint_footer(c, app);
+        if (app.watching() && dimmer_alpha > .001f)
+            c.list.rounded_rect({0, 0, 1920, 1080}, 0, Color::rgb(0x000000, dimmer_alpha));
     }
     void draw(const App& app, Canvas& c) const {
         draw_base(app, c);
@@ -3766,6 +4030,7 @@ bool HomeUi::wants_glass() const {
     return (impl_->model && impl_->model->watching() && impl_->watch_alpha.value > .001f &&
             !impl_->model->menu_visible && !impl_->model->launch_visible) ||
            (impl_->model && impl_->model->next_episode_visible) ||
+           (impl_->model && Impl::skip_prompt_visible(*impl_->model)) ||
            (impl_->model && !impl_->model->watching() && impl_->model->view == "downloads" &&
             impl_->download_panel_transition.visible()) ||
            impl_->dropdown.visible() || impl_->tracks.visible() ||

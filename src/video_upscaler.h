@@ -6,6 +6,7 @@
 #include "mpv_shader_runner.h"
 #include <cstdint>
 #include <string>
+#include <span>
 
 struct VideoPictureSettings {
     int brightness = 0;    // -50..+50
@@ -25,6 +26,7 @@ public:
         Lanczos,
         Fsr1,
         Fsrcnnx,
+        A4kRestore,
         A4kRestoreFsr1,
         A4kRestoreLanczos,
         A4kAFast,
@@ -51,6 +53,7 @@ public:
     using PictureSettings = VideoPictureSettings;
 
     static UpscalerMode parse_mode(const std::string& name);
+    static std::vector<UpscalerMode> parse_layers(const std::string& value);
     static DebandMode parse_deband(const std::string& name);
     static bool is_anime4k(UpscalerMode mode);
 
@@ -71,8 +74,18 @@ public:
                      DebandMode deband = DebandMode::Off,
                      PictureSettings picture = PictureSettings{});
 
+    uint32_t process_layers(uint32_t src_tex, int src_w, int src_h, int dst_w, int dst_h,
+                            std::span<const UpscalerMode> layers, int sharpening_pct, bool hdr_pq,
+                            DebandMode deband, PictureSettings picture);
+
+    uint32_t compare_layers(uint32_t src_tex, int src_w, int src_h, int dst_w, int dst_h,
+                            std::span<const UpscalerMode> left, std::span<const UpscalerMode> right,
+                            int sharpening_pct, float split_01, bool hdr_pq,
+                            DebandMode deband, PictureSettings picture,
+                            int left_sharpening_pct = -1);
+
     // Runs Left (with 0 sharpening) and Right (with right_sharpening_pct) and
-    // composites a split-screen comparison at split_01 (0..1) with a 2px divider.
+    // composites a split-screen comparison at split_01 (0..1).
     uint32_t process_compare(uint32_t src_tex, int src_w, int src_h, int dst_w, int dst_h,
                              UpscalerMode left_mode, UpscalerMode right_mode,
                              int right_sharpening_pct, float split_01, bool hdr_pq = false,
@@ -105,13 +118,14 @@ private:
     void release_target(Target& t);
     void draw_pass(uint32_t program, uint32_t in_tex, Target& target, int out_w, int out_h);
     uint32_t run_pipeline(uint32_t src_tex, int src_w, int src_h, int dst_w, int dst_h,
-                          UpscalerMode mode, int sharpening_pct, bool hdr_pq,
+                          std::span<const UpscalerMode> layers, int sharpening_pct, bool hdr_pq,
                           DebandMode deband, const PictureSettings& picture,
                           int& cur_w_out, int& cur_h_out);
     std::string resolve_fsrcnnx_path() const;
 
     uint32_t vao_ = 0;
     Target targets_[2]{};
+    Target layer_input_{};
     Target deband_target_{};
     Target luma_target_{};
     Target picture_target_{};

@@ -17,7 +17,7 @@
 #define PAGE_BYTES ((size_t)0x4000)
 #define MIN_PICTURE (1 * MIB)
 #define POOL_LIMIT (1536 * MIB)
-#define RESERVE (128 * MIB)
+#define RESERVE (96 * MIB)
 #define EXTENTS 2048
 #define MAX_PAGES (4096 * MIB / PAGE_BYTES)
 
@@ -395,7 +395,7 @@ static void test_aligned_and_fragmented(void)
     end_case();
 
     begin_case("fragmented_free_extents_preserve_total_reserve");
-    available_budget = 384 * MIB;
+    available_budget = RESERVE + (4 * 16 + 3 * 64) * MIB;
     for (unsigned i = 0; i < 4; ++i)
         memset(physical_pages + (64 + i * 80) * MIB / PAGE_BYTES, 2, 16 * MIB / PAGE_BYTES);
     const unsigned query_before = queries;
@@ -408,7 +408,7 @@ static void test_aligned_and_fragmented(void)
     require(queries > query_before + 4, "fragmented reserve was not checked across disjoint extents");
     const unsigned allocations_before = allocations;
     require(!picture_alloc(MIN_PICTURE) && allocations == allocations_before,
-            "fragmented allocation consumed the final 128 MiB reserve");
+            "fragmented allocation consumed the direct-memory reserve");
     for (unsigned i = 0; i < 3; ++i) {
         check_picture(held[i], 64 * MIB, (unsigned char)i);
         require(picture_free(held[i]), "fragmented allocation lost ownership");

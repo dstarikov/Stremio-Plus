@@ -7,9 +7,6 @@
 // the functions normally and have the system load the module by its ID
 // before the first call - ps5_load_modules(), called before SDL starts.
 //
-// libSceKeyboard (USB keyboards) is not needed; these stand-ins report none.
-
-#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -17,27 +14,19 @@ int sceSysmoduleLoadModule(uint16_t id);
 int sceKernelDebugOutText(int channel, const char* text);
 
 #define SCE_SYSMODULE_IME_DIALOG 0x0096
+#define SCE_SYSMODULE_KEYBOARD 0x0106
 
-void ps5_load_modules(void) {
+static int load_module(uint16_t id, const char* name) {
 	char line[128];
-	int r = sceSysmoduleLoadModule(SCE_SYSMODULE_IME_DIALOG);
-	snprintf(line, sizeof(line), "[stremio] on-screen keyboard module: %s (0x%x)\n", r == 0 ? "loaded" : "FAILED",
-	         (unsigned)r);
+	int r = sceSysmoduleLoadModule(id);
+	snprintf(line, sizeof(line), "[stremio] %s module: %s (0x%x)\n", name,
+	         r == 0 ? "loaded" : "FAILED", (unsigned)r);
 	sceKernelDebugOutText(0, line);
+	return r == 0;
 }
 
-// ---- USB keyboards (libSceKeyboard): none ---------------------------------------------------
-
-int sceKeyboardInit(void) { return 0; }
-
-int sceKeyboardOpen(int user, int type, int index, void* param) {
-	(void)user; (void)type; (void)index; (void)param;
-	return -1;  // SDL then reads no keyboard
-}
-
-int sceKeyboardClose(int handle) { (void)handle; return 0; }
-
-int sceKeyboardReadState(int handle, void* state) {
-	(void)handle; (void)state;
-	return -1;
+int ps5_load_modules(void) {
+	int ime = load_module(SCE_SYSMODULE_IME_DIALOG, "on-screen keyboard");
+	int keyboard = load_module(SCE_SYSMODULE_KEYBOARD, "hardware keyboard");
+	return ime | (keyboard << 1);
 }

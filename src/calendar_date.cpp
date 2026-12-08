@@ -6,6 +6,16 @@
 #include <cstdio>
 #include <vector>
 
+std::string calendar_time(const std::tm& local, bool use_24_hour_clock) {
+    char text[16];
+    if (use_24_hour_clock)
+        std::snprintf(text, sizeof(text), "%02d:%02d", local.tm_hour, local.tm_min);
+    else
+        std::snprintf(text, sizeof(text), "%d:%02d %s", (local.tm_hour + 11) % 12 + 1,
+                      local.tm_min, local.tm_hour < 12 ? "AM" : "PM");
+    return text;
+}
+
 namespace {
 constexpr std::array<const char*, 7> days_it = {"domenica", "lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato"};
 constexpr std::array<const char*, 7> days_en = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};

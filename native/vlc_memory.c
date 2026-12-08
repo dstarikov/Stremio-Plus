@@ -9,7 +9,7 @@
 
 #define PICTURE_ALIGNMENT ((size_t)0x4000)
 #define PICTURE_POOL_BYTES ((size_t)1536 << 20)
-#define DIRECT_RESERVE_BYTES ((size_t)128 << 20)
+#define DIRECT_RESERVE_BYTES ((size_t)96 << 20)
 #define PICTURE_MAPS 2048
 #define BUDGET_QUERY_LIMIT 64
 
@@ -66,7 +66,8 @@ static int direct_budget_allows(size_t length, int64_t total)
     size_t available = 0;
     int contiguous = 0;
     const size_t needed = length + DIRECT_RESERVE_BYTES;
-    for (unsigned query = 0; count && query < BUDGET_QUERY_LIMIT; ++query) {
+    unsigned query = 0;
+    for (; count && query < BUDGET_QUERY_LIMIT; ++query) {
         const struct range range = ranges[--count];
         int64_t start = -1;
         size_t size = 0;
@@ -84,6 +85,12 @@ static int direct_budget_allows(size_t length, int64_t total)
         if (end < range.last && count < BUDGET_QUERY_LIMIT)
             ranges[count++] = (struct range){end, range.last};
     }
+    picture_stats.rejected_budget_requested = length;
+    picture_stats.rejected_budget_counted = available;
+    picture_stats.rejected_budget_required = needed;
+    picture_stats.rejected_budget_queries = query;
+    picture_stats.rejected_budget_pending_ranges = count;
+    picture_stats.rejected_budget_has_contiguous = contiguous;
     return 0;
 }
 
@@ -104,9 +111,18 @@ void *stremio_direct_alloc(size_t size, size_t alignment)
             entry = &picture_maps[i];
     }
     const int64_t total = sceKernelGetDirectMemorySize();
-    if (!entry || length > PICTURE_POOL_BYTES - picture_stats.direct_bytes ||
-        total <= 0 || alignment > (uint64_t)total || !direct_budget_allows(length, total))
+    if (!entry) {
+        ++picture_stats.fallback_mapping_slots;
         goto fallback;
+    }
+    if (length > PICTURE_POOL_BYTES - picture_stats.direct_bytes) {
+        ++picture_stats.fallback_pool_limit;
+        goto fallback;
+    }
+    if (total <= 0 || alignment > (uint64_t)total || !direct_budget_allows(length, total)) {
+        ++picture_stats.fallback_direct_budget;
+        goto fallback;
+    }
 
     /* Software decode repeatedly reads its reference pictures. Keep them in
      * cached memory, as in EVO Player's large-block allocator; uncached

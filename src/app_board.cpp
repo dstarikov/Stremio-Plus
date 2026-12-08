@@ -259,7 +259,16 @@ std::vector<Item> App::continue_watching() const {
 			out.push_back(it);
 		}
 	}
-	std::sort(out.begin(), out.end(), [](const Item& a, const Item& b) { return a.last_watched > b.last_watched; });
+	// A device with a bad clock can otherwise pin future-dated items ahead
+	// of genuine recent playback for months.
+	const int64_t latest = now_epoch_ms() + 5 * 60 * 1000;
+	std::sort(out.begin(), out.end(), [latest](const Item& a, const Item& b) {
+		const bool a_future = a.last_watched > latest;
+		const bool b_future = b.last_watched > latest;
+		if (a_future != b_future) return !a_future;
+		if (a.last_watched != b.last_watched) return a.last_watched > b.last_watched;
+		return a.id < b.id;
+	});
 	if (out.size() > kMaxRowCards) out.resize(kMaxRowCards);
 	return out;
 }
@@ -692,6 +701,7 @@ void App::search_button(Btn b) {
 	case Btn::Right:
 		move_in_rows(search_rows, search_row, search_col, b, moved);
 		if (moved) refresh_search_cards();
+		else if (b == Btn::Up) zone = "searchbox";
 		break;
 	case Btn::Cross:
 		if (search_row < int(search_map_.size())) {
@@ -706,8 +716,6 @@ void App::search_button(Btn b) {
 		}
 		break;
 	case Btn::Circle:
-		search_gen_++;
-		if (search_cancel_) search_cancel_->store(true);
 		set_view("home");
 		zone = "content";
 		break;

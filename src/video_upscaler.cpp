@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "video_upscaler.h"
+#include "upscaling_layers.h"
 #include "gfx/gl_program.hpp"
 #include "util.h"
 #include <GL/glcorearb.h>
@@ -304,18 +305,22 @@ void main() {
 }
 )GLSL";
 
-// Split-screen comparison shader with 2px vertical divider line.
+// Split-screen comparison with a dark outline around the light divider.
 constexpr const char* kSplitCompareFrag = R"GLSL(
 in vec2 uv;
 out vec4 color;
 uniform sampler2D u_left_tex;
 uniform sampler2D u_right_tex;
 uniform float u_split;
-uniform float u_texel_x;
+uniform float u_divider_unit;
+uniform float u_divider_white;
 
 void main() {
-    if (abs(uv.x - u_split) <= u_texel_x) {
-        color = vec4(1.0, 1.0, 1.0, 1.0);
+    float distance_to_split = abs(uv.x - u_split);
+    if (distance_to_split <= u_divider_unit) {
+        color = vec4(vec3(u_divider_white), 1.0);
+    } else if (distance_to_split <= 2.0 * u_divider_unit) {
+        color = vec4(0.0, 0.0, 0.0, 1.0);
     } else if (uv.x < u_split) {
         color = texture(u_left_tex, uv);
     } else {
@@ -414,6 +419,7 @@ VideoUpscaler::UpscalerMode VideoUpscaler::parse_mode(const std::string& name) {
     if (name == "lanczos") return UpscalerMode::Lanczos;
     if (name == "fsr1") return UpscalerMode::Fsr1;
     if (name == "fsrcnnx") return UpscalerMode::Fsrcnnx;
+    if (name == "a4k_restore") return UpscalerMode::A4kRestore;
     if (name == "a4k_restore_fsr1") return UpscalerMode::A4kRestoreFsr1;
     if (name == "a4k_restore_lanczos") return UpscalerMode::A4kRestoreLanczos;
     if (name == "a4k_a_fast" || name == "anime4k_fast") return UpscalerMode::A4kAFast;
@@ -429,6 +435,12 @@ VideoUpscaler::UpscalerMode VideoUpscaler::parse_mode(const std::string& name) {
     if (name == "a4k_bb_hq") return UpscalerMode::A4kBBHq;
     if (name == "a4k_ca_hq") return UpscalerMode::A4kCAHq;
     return UpscalerMode::Off;
+}
+
+std::vector<VideoUpscaler::UpscalerMode> VideoUpscaler::parse_layers(const std::string& value) {
+    std::vector<UpscalerMode> result;
+    for (const auto& id : upscaling::unpack(value)) result.push_back(parse_mode(id));
+    return result;
 }
 
 VideoUpscaler::DebandMode VideoUpscaler::parse_deband(const std::string& name) {
@@ -489,6 +501,7 @@ void VideoUpscaler::release() {
     a4k_runner_.release();
     release_target(targets_[0]);
     release_target(targets_[1]);
+    release_target(layer_input_);
     release_target(deband_target_);
     release_target(luma_target_);
     release_target(picture_target_);
@@ -601,7 +614,7 @@ void VideoUpscaler::draw_pass(uint32_t program, uint32_t in_tex, Target& target,
 }
 
 uint32_t VideoUpscaler::run_pipeline(uint32_t src_tex, int src_w, int src_h, int dst_w, int dst_h,
-                                     UpscalerMode mode, int sharpening_pct, bool hdr_pq,
+                                     std::span<const UpscalerMode> layers, int sharpening_pct, bool hdr_pq,
                                      DebandMode deband, const PictureSettings& picture,
                                      int& cur_w_out, int& cur_h_out) {
     sharpening_pct = std::clamp(sharpening_pct, 0, 100);
@@ -645,12 +658,6 @@ uint32_t VideoUpscaler::run_pipeline(uint32_t src_tex, int src_w, int src_h, int
         }
     }
 
-    const bool need_upscale = (cur_w < dst_w || cur_h < dst_h);
-    const bool is_restore_combo = (mode == UpscalerMode::A4kRestoreFsr1 || mode == UpscalerMode::A4kRestoreLanczos);
-    const bool run_stage1 = is_anime4k(mode) ||
-                            ((mode == UpscalerMode::Lanczos || mode == UpscalerMode::Fsr1 ||
-                              mode == UpscalerMode::Fsrcnnx) && need_upscale);
-
     auto run_lanczos = [&](int in_w, int in_h) {
         const int capped_h = std::min(in_h, kMaxHeight);
         if (ensure_program(prog_lanczos_h_, "Upscaler Lanczos H", kLanczosFrag) &&
@@ -688,7 +695,23 @@ uint32_t VideoUpscaler::run_pipeline(uint32_t src_tex, int src_w, int src_h, int
         }
     };
 
-    if (run_stage1) {
+    for (const auto mode : layers) {
+        const bool need_upscale = cur_w < dst_w || cur_h < dst_h;
+        const bool restore = mode == UpscalerMode::A4kRestore || mode == UpscalerMode::A4kRestoreFsr1 ||
+                             mode == UpscalerMode::A4kRestoreLanczos;
+        if (!restore && !is_anime4k(mode) &&
+            (!need_upscale || mode == UpscalerMode::Off)) continue;
+
+        // Each shader chain reuses scratch textures. Keep its input separate
+        // from those textures, including when consecutive layers use one runner.
+        if (cur_tex != src_tex && cur_tex != deband_target_.tex && cur_tex != layer_input_.tex) {
+            if (!ensure_program(prog_copy_, "Upscaler Copy", kCopyFrag) ||
+                !ensure_target(layer_input_, cur_w, cur_h, fmt)) break;
+            draw_pass(prog_copy_.id, cur_tex, layer_input_, cur_w, cur_h);
+            cur_tex = layer_input_.tex;
+            // If this layer fails or is a no-op, the preserved input is valid.
+            next_target = 0;
+        }
         if (mode == UpscalerMode::Lanczos) {
             run_lanczos(cur_w, cur_h);
         } else if (mode == UpscalerMode::Fsr1) {
@@ -721,7 +744,7 @@ uint32_t VideoUpscaler::run_pipeline(uint32_t src_tex, int src_w, int src_h, int
                     next_target = 1;
                 }
             }
-        } else if (is_restore_combo && !shader_dir_.empty()) {
+        } else if (restore && !shader_dir_.empty()) {
             auto p = [&](const char* file) {
                 if (shader_dir_.back() == '/' || shader_dir_.back() == '\\') return shader_dir_ + file;
                 return shader_dir_ + "/" + file;
@@ -737,7 +760,7 @@ uint32_t VideoUpscaler::run_pipeline(uint32_t src_tex, int src_w, int src_h, int
                 cur_h = res.h;
                 if (cur_w < dst_w || cur_h < dst_h) {
                     if (mode == UpscalerMode::A4kRestoreFsr1) run_fsr1(cur_w, cur_h);
-                    else run_lanczos(cur_w, cur_h);
+                    else if (mode == UpscalerMode::A4kRestoreLanczos) run_lanczos(cur_w, cur_h);
                 }
             }
         } else if (is_anime4k(mode) && !shader_dir_.empty()) {
@@ -797,6 +820,13 @@ uint32_t VideoUpscaler::run_pipeline(uint32_t src_tex, int src_w, int src_h, int
 uint32_t VideoUpscaler::process(uint32_t src_tex, int src_w, int src_h, int dst_w, int dst_h,
                                 UpscalerMode mode, int sharpening_pct, bool hdr_pq,
                                 DebandMode deband, PictureSettings picture) {
+    return process_layers(src_tex, src_w, src_h, dst_w, dst_h, std::span(&mode, 1),
+                          sharpening_pct, hdr_pq, deband, picture);
+}
+
+uint32_t VideoUpscaler::process_layers(uint32_t src_tex, int src_w, int src_h, int dst_w, int dst_h,
+                                       std::span<const UpscalerMode> layers, int sharpening_pct, bool hdr_pq,
+                                       DebandMode deband, PictureSettings picture) {
     active_last_ = false;
     out_w_ = src_w;
     out_h_ = src_h;
@@ -810,9 +840,10 @@ uint32_t VideoUpscaler::process(uint32_t src_tex, int src_w, int src_h, int dst_
     dst_h = std::clamp(dst_h, 1, kMaxHeight);
 
     const bool need_upscale = (src_w < dst_w || src_h < dst_h);
-    const bool run_stage1 = is_anime4k(mode) ||
-                            ((mode == UpscalerMode::Lanczos || mode == UpscalerMode::Fsr1 ||
-                              mode == UpscalerMode::Fsrcnnx) && need_upscale);
+    const bool run_stage1 = std::any_of(layers.begin(), layers.end(), [need_upscale](UpscalerMode mode) {
+        return is_anime4k(mode) || mode == UpscalerMode::A4kRestore ||
+               (need_upscale && mode != UpscalerMode::Off);
+    });
     const bool run_stage2 = sharpening_pct > 0;
     const bool run_deband = deband != DebandMode::Off;
     const bool run_picture = !picture.is_default();
@@ -845,7 +876,7 @@ uint32_t VideoUpscaler::process(uint32_t src_tex, int src_w, int src_h, int dst_
 
     int cur_w = src_w, cur_h = src_h;
     uint32_t cur_tex = run_pipeline(src_tex, src_w, src_h, dst_w, dst_h,
-                                    mode, sharpening_pct, hdr_pq, deband, picture, cur_w, cur_h);
+                                    layers, sharpening_pct, hdr_pq, deband, picture, cur_w, cur_h);
 
     glBindFramebuffer(GL_FRAMEBUFFER, GLuint(prev_fbo));
     glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
@@ -867,6 +898,16 @@ uint32_t VideoUpscaler::process_compare(uint32_t src_tex, int src_w, int src_h, 
                                         UpscalerMode left_mode, UpscalerMode right_mode,
                                         int right_sharpening_pct, float split_01, bool hdr_pq,
                                         DebandMode deband, PictureSettings picture) {
+    return compare_layers(src_tex, src_w, src_h, dst_w, dst_h,
+                          std::span(&left_mode, 1), std::span(&right_mode, 1),
+                          right_sharpening_pct, split_01, hdr_pq, deband, picture, 0);
+}
+
+uint32_t VideoUpscaler::compare_layers(uint32_t src_tex, int src_w, int src_h, int dst_w, int dst_h,
+                                       std::span<const UpscalerMode> left, std::span<const UpscalerMode> right,
+                                       int sharpening_pct, float split_01, bool hdr_pq,
+                                       DebandMode deband, PictureSettings picture, int left_sharpening_pct) {
+    if (left_sharpening_pct < 0) left_sharpening_pct = sharpening_pct;
     active_last_ = false;
     out_w_ = src_w;
     out_h_ = src_h;
@@ -906,11 +947,10 @@ uint32_t VideoUpscaler::process_compare(uint32_t src_tex, int src_w, int src_h, 
     int final_w = src_w;
     int final_h = src_h;
 
-    // 1. Render Left (0 sharpening) and isolate into compare_left_target_ if non-raw.
+    // Isolate the left output before processing the right side.
     int left_w = src_w, left_h = src_h;
-    uint32_t left_tex = (left_mode == UpscalerMode::Off && deband == DebandMode::Off && picture.is_default())
-                            ? src_tex
-                            : run_pipeline(src_tex, src_w, src_h, dst_w, dst_h, left_mode, 0, hdr_pq, deband, picture, left_w, left_h);
+    uint32_t left_tex = run_pipeline(src_tex, src_w, src_h, dst_w, dst_h,
+                                      left, left_sharpening_pct, hdr_pq, deband, picture, left_w, left_h);
     if (left_tex != src_tex) {
         if (ensure_program(prog_copy_, "Upscaler Compare Copy", kCopyFrag) &&
             ensure_target(compare_left_target_, left_w, left_h, fmt)) {
@@ -921,10 +961,10 @@ uint32_t VideoUpscaler::process_compare(uint32_t src_tex, int src_w, int src_h, 
         }
     }
 
-    // 2. Render Right (with right_sharpening_pct).
+    // 2. Render right with the same shared picture controls.
     int right_w = src_w, right_h = src_h;
     uint32_t right_tex = run_pipeline(src_tex, src_w, src_h, dst_w, dst_h,
-                                      right_mode, right_sharpening_pct, hdr_pq, deband, picture, right_w, right_h);
+                                      right, sharpening_pct, hdr_pq, deband, picture, right_w, right_h);
 
     // 3. Composite Left | Right into compare_out_target_.
     if (ensure_program(prog_split_compare_, "Upscaler Split Compare", kSplitCompareFrag) &&
@@ -942,7 +982,10 @@ uint32_t VideoUpscaler::process_compare(uint32_t src_tex, int src_w, int src_h, 
         glUniform1i(glGetUniformLocation(prog_split_compare_.id, "u_right_tex"), 1);
 
         glUniform1f(glGetUniformLocation(prog_split_compare_.id, "u_split"), split_01);
-        glUniform1f(glGetUniformLocation(prog_split_compare_.id, "u_texel_x"), 1.0f / float(dst_w));
+        glUniform1f(glGetUniformLocation(prog_split_compare_.id, "u_divider_unit"),
+                    std::max(1.0f / float(dst_w), 1.0f / 720.0f));
+        // In PQ, 0.58 corresponds to approximately 203 nits of UI white.
+        glUniform1f(glGetUniformLocation(prog_split_compare_.id, "u_divider_white"), hdr_pq ? 0.58f : 1.0f);
 
         glBindVertexArray(vao_);
         glDrawArrays(GL_TRIANGLES, 0, 3);

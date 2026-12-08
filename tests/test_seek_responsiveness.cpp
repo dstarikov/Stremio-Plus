@@ -1,5 +1,6 @@
 // Production seek dispatch/reopen bodies; VLC lifecycle is a controlled boundary.
 #include "player_seek.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -30,7 +31,7 @@ struct Fixture {
     using State = Player::State;
     struct Parent {
         Player::State state_ = Player::State::Playing;
-        bool paused = true;
+        bool paused_ = true;
         int audio_track = 4, subtitle_track = 7;
     } parent;
     struct Input {
@@ -45,6 +46,13 @@ struct Fixture {
     std::atomic<uint64_t> active_seek_generation{0};
     std::atomic<bool> stop_requested{false}, end_reached{false}, seeking{false}, seek_time_seen{false};
     std::atomic<bool> native_position_known{true};
+    bool expects_video = true;
+    int64_t last_picture_clock = 0;
+    std::optional<playback_seek::Target> direct_seek;
+    int64_t seek_deadline = 0;
+    int64_t seek_last_picture = 0;
+    std::atomic<unsigned> seek_retries{0};
+    static constexpr int64_t kSeekTimeoutUs = 15'000'000;
     std::atomic<double> presented{100}, seek_target{0};
     double seek_progress = 0, seek_previous_position = -1;
     void* player = this;
@@ -53,7 +61,7 @@ struct Fixture {
     std::vector<double> reopened;
     Fixture() { stops = releases = direct_seeks = 0; stopping = {}; media_seekable = true; }
     void clear_output() { ++clears; }
-    bool start_media(double target) { reopened.push_back(target); return true; }
+    bool start_media(double target) { seek_target = target; reopened.push_back(target); return true; }
 #include "seek_reopen_body.inc"
     void dispatch_once() {
         do {
@@ -115,12 +123,42 @@ int main() {
         check(!fixture.input.abort && fixture.clears == 1 && fixture.active_seek_generation == 3,
               "new decoder generation starts only after obsolete output is cleared");
         check(fixture.input.options.url == source && fixture.input.options.download_id == "same-download" &&
-              fixture.parent.paused && fixture.parent.audio_track == 4 && fixture.parent.subtitle_track == 7,
+              fixture.parent.paused_ && fixture.parent.audio_track == 4 && fixture.parent.subtitle_track == 7,
               "reopen handoff preserves source/download identity, pause and track selections");
         fixture.seek_requests.displayed(1);
         check(fixture.seek_requests.position(90) == 70, "stale seek completion cannot replace latest preview");
         fixture.seek_requests.displayed(fixture.active_seek_generation);
         check(fixture.seek_requests.position(70.1) == 70.1, "only the newest displayed generation completes the seek");
+    }
+    {
+        Fixture fixture;
+        fixture.input.options.url = "https://example.test/feature.mkv";
+        fixture.presented = 3616;
+        fixture.seek_requests.request(76, 0);
+        clock_now = 300000;
+        fixture.dispatch_once();
+        check(fixture.reopened == std::vector<double>{76} && !direct_seeks,
+              "large backward HTTP seek reopens the stream at the settled target");
+    }
+    {
+        Fixture fixture;
+        fixture.parent.paused_ = false;
+        fixture.seek_requests.request(1200, 0);
+        clock_now = 300000; fixture.dispatch_once();
+        clock_now += Fixture::kSeekTimeoutUs; fixture.dispatch_once();
+        check(fixture.reopened == std::vector<double>{1200}, "one stalled direct seek reopens at the requested time");
+        fixture.end_reached = true;
+        clock_now += Fixture::kSeekTimeoutUs; fixture.dispatch_once();
+        check(fixture.parent.state_ == Player::State::Opening && stops == 1,
+              "a retry that ends early waits through the backoff");
+        clock_now += Fixture::kSeekTimeoutUs; fixture.dispatch_once();
+        check(fixture.reopened == std::vector<double>({1200, 1200}) && fixture.seek_retries == 2,
+              "stalled seeks retry again at the same target");
+        fixture.end_reached = false;
+        fixture.last_picture_clock = ++clock_now;
+        fixture.seeking = false;
+        fixture.dispatch_once();
+        check(fixture.seek_retries == 0, "a fresh picture clears the seek retry message");
     }
     {
         Fixture fixture; fixture.input.options.url = "torrent://same-infohash/4";

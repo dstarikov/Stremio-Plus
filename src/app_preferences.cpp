@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "app.h"
+#include "upscaling_layers.h"
 #include "calendar_date.h"
 #include "download_directory.h"
 #include "ui_language.h"
@@ -15,12 +16,12 @@
 
 namespace {
 enum Row {
-    Account, SharedStremioLogin, Language, DateComponents, DateFormat, TorrentSpeed, DownloadDirectory, SubLangs, AutoSubs, SubSize,
+    Account, SharedStremioLogin, Language, DateComponents, DateFormat, TimeFormat, TorrentSpeed, DownloadDirectory, SubLangs, AutoSubs, SubSize,
     SubVerticalOffset, SubBackground, SubColor, SubEffect, SubFont, SubDelay,
-    AudioLangs, Autoplay, NextEpisodeDelay, SeekStep, ShoulderSeekStep, StreamCache, Resolution, ReducedMotion, Contrast,
+    AudioLangs, Autoplay, NextEpisodeDelay, Seeking, SeekStep, ShoulderSeekStep, StickSeekMultiplier, StreamCache, HttpConnections, SingleReadAhead, Resolution, ReducedMotion, Contrast,
     ControllerLight, Sounds, Volume, Statistics, Addons, Reload, DiagServer, Exit,
-    AudioPassthrough, DisplayRefresh, HdrOutput, VideoUpscaler, VideoSharpening,
-    VideoDeband, VideoAspect, VideoBrightness, VideoContrast, VideoSaturation, VideoGamma, Count
+    AudioPassthrough, SamsungTv, DisplayRefresh, HdrOutput, VideoUpscaler, VideoSharpening,
+    VideoDeband, VideoAspect, VideoBrightness, VideoContrast, VideoSaturation, VideoGamma, AudioDelay, OledDimmer, Count
 };
 
 struct LanguageChoice { const char* code; const char* italian; const char* english; };
@@ -49,6 +50,7 @@ constexpr LanguageChoice languages[] = {
     {"hun", "Ungherese", "Hungarian"}, {"vie", "Vietnamita", "Vietnamese"}
 };
 constexpr int next_episode_delays[] = {5, 10, 15, 30, 60, 120};
+constexpr int oled_dimmer_choices[] = {0, 1, 2, 5, 10};
 
 std::string relocation_error(const std::string& error, bool italian) {
     int code = 0;
@@ -158,6 +160,10 @@ void App::settings_refresh() {
             settings_.date_components ? settings_.date_components : kAllDateComponents));
     choice(DateFormat, {t("Breve", "Short"), t("Esteso", "Long"), t("Numerico", "Numeric"), "ISO"},
         settings_.date_format == "long" ? 1 : settings_.date_format == "numeric" ? 2 : settings_.date_format == "iso" ? 3 : 0);
+    row(TimeFormat, "use_24_hour_clock", t("Formato dell'ora", "Time format"),
+        t("Scegli come mostrare l'ora.", "Choose how the clock displays time."));
+    choice(TimeFormat, {t("24 ore", "24-hour"), t("12 ore (AM/PM)", "12-hour (AM/PM)")},
+        settings_.use_24_hour_clock ? 0 : 1);
     row(TorrentSpeed, "torrent_speed_profile", t("Profilo torrent", "Torrent profile"),
         t("Prestazioni del motore integrato. Ultra veloce è il profilo massimo.",
           "Built-in engine performance. Ultra fast is the maximum profile."));
@@ -207,14 +213,38 @@ void App::settings_refresh() {
     for (int i = 0; i < 6; ++i) if (settings_.next_episode_delay_seconds == next_episode_delays[i]) delay_choice = i;
     choice(NextEpisodeDelay, {"5 s", "10 s", "15 s", "30 s", "60 s", "120 s"}, delay_choice);
     s_rows[NextEpisodeDelay].enabled = settings_.autoplay_next;
+    row(Seeking, "seeking", t("Salti di riproduzione", "Seeking"),
+        t("Imposta la durata dei salti e la velocità della levetta.",
+          "Change seek intervals and how quickly the left stick accelerates."));
     row(SeekStep, "seek_seconds", t("Salto con la croce direzionale", "Directional seek interval"),
         t("Durata di ciascun salto avanti o indietro nel video.", "Time advanced or rewound by each directional seek.")); slider(SeekStep, float(settings_.seek_seconds), 5, 60, 5, " s");
     row(ShoulderSeekStep, "shoulder_seek_seconds", t("Salto con L1 / R1", "L1 / R1 seek interval"),
         t("Durata indipendente dal salto con la croce direzionale.", "Independent from the directional seek interval."));
     slider(ShoulderSeekStep, float(settings_.shoulder_seek_seconds), 5, 300, 5, " s");
+    row(StickSeekMultiplier, "max_stick_seek_multiplier", t("Salto massimo con levetta", "Maximum left-stick seek"),
+        t("Limite del moltiplicatore mentre tieni la levetta a sinistra o a destra.",
+          "Limit the seek multiplier when you hold the left stick left or right. Choose 1× to disable acceleration."));
+    std::vector<std::string> multipliers;
+    int multiplier_index = 0;
+    for (int multiplier : Settings::seek_multipliers) {
+        if (multiplier == settings_.max_stick_seek_multiplier) multiplier_index = static_cast<int>(multipliers.size());
+        multipliers.push_back(std::to_string(multiplier) + "×");
+    }
+    choice(StickSeekMultiplier, std::move(multipliers), multiplier_index);
+    row(HttpConnections, "http_stream_connections", t("Connessioni HTTP", "HTTP stream connections"),
+        t("Più connessioni possono riempire il buffer più in fretta e ridurre l'attesa dopo un salto lungo. Prova 2 per bilanciare velocità e stabilità. Se il video si blocca o il server limita le richieste, scegli Singola. Si applica al prossimo flusso HTTP diretto.",
+          "More connections can fill the buffer faster and shorten the wait after long seeks. Try 2 for a balance of speed and stability. Choose Single if playback stalls or the server limits requests. Applies to the next direct HTTP stream."));
+    choice(HttpConnections, {t("Singola", "Single"), "2", "3", "4", "5", "6"},
+           settings_.http_stream_connections - 1);
+    row(SingleReadAhead, "single_read_ahead_mib", t("Buffer HTTP a connessione singola", "Single-connection read-ahead"),
+        t("Memoria per il buffer anticipato dei flussi HTTP a connessione singola. Si applica al prossimo video.",
+          "RAM for buffering ahead on single-connection HTTP streams. Applies to the next video."));
+    choice(SingleReadAhead, {"16 MiB", "32 MiB", "64 MiB", "128 MiB"},
+           settings_.single_read_ahead_mib == 16 ? 0 : settings_.single_read_ahead_mib == 64 ? 2 :
+           settings_.single_read_ahead_mib == 128 ? 3 : 1);
     row(StreamCache, "stream_cache_mode", t("Cache di streaming", "Stream cache"),
         t("Dove mantenere il buffer anticipato per i flussi diretti. Memoria evita rallentamenti del disco su PS5; Archiviazione consente un buffer più grande per connessioni lente. Si applica al prossimo video.",
-          "Where to hold read-ahead data for direct streams. Memory avoids PS5 storage stalls; Storage allows a larger buffer for slow connections. Applies to the next video."));
+          "Where to hold read-ahead data for parallel HTTP streams. Memory avoids PS5 storage stalls. Storage allows a larger buffer for slow connections. Applies to the next video."));
     choice(StreamCache, {t("Memoria (128 MB)", "Memory (128 MB)"), t("Memoria (256 MB)", "Memory (256 MB)"),
         t("Archiviazione (Disco)", "Storage (Disk)")}, std::clamp(settings_.stream_cache_mode, 0, 2));
     row(Resolution, "display_resolution", t("Risoluzione di uscita", "Output resolution"),
@@ -239,6 +269,14 @@ void App::settings_refresh() {
         t("Invia Dolby Digital, Dolby Digital Plus, DTS e Dolby TrueHD (Atmos compreso) al ricevitore HDMI come bitstream originale. PCM se il ricevitore non elenca il formato. Si applica al prossimo video.",
           "Send Dolby Digital, Dolby Digital Plus, DTS and Dolby TrueHD (Atmos included) to the HDMI receiver as the original bitstream. PCM when the receiver does not list the format. Applies to the next video."));
     toggle(AudioPassthrough, settings_.audio_passthrough);
+    row(SamsungTv, "samsung_tv", t("Volume TV Samsung", "Samsung TV volume"),
+        t("Associa una TV sulla stessa rete. Durante la riproduzione, usa la levetta destra su o giù per il volume. Premi R3 per silenziare o riattivare l'audio.",
+          "Pair a TV on the same network. During playback, push the right stick up or down for volume. Click R3 to toggle mute."),
+        samsung_pair_busy_ ? t("Attendi…", "Please wait…") :
+        settings_.samsung_tv_address.empty() ? t("Configura", "Set up") : settings_.samsung_tv_address);
+    row(AudioDelay, "audio_delay_ms", t("Ritardo audio", "Audio delay"),
+        t("Sincronizza audio e video. I valori positivi ritardano l'audio.", "Lip-sync: positive values delay the audio."));
+    slider(AudioDelay, float(settings_.audio_delay_ms), -5000, 5000, 50, " ms");
     row(DisplayRefresh, "display_refresh", t("Uscita 120 Hz", "120 Hz output"),
         t("Automatico abilita l'uscita ad alta frequenza quando supportata. Solo riproduzione ripristina la frequenza di sistema nei menu.",
           "Auto enables supported high refresh output. Playback only restores the system refresh rate in menus."));
@@ -248,30 +286,9 @@ void App::settings_refresh() {
         t("Passa la console in HDR10 mentre un video HDR10, HLG o Dolby Vision (profilo 7 o 8) è in riproduzione su uno schermo HDR. Richiede l'impostazione PS5 HDR: Attivo quando supportato.",
           "Switches the console to HDR10 while an HDR10, HLG or Dolby Vision (profile 7 or 8) video plays on an HDR display. Needs the PS5 setting HDR: On When Supported."));
     toggle(HdrOutput, settings_.hdr_output);
-    row(VideoUpscaler, "video_upscaler", t("Upscaling video GPU", "GPU video upscaler"),
-        t("Scala i video a risoluzione inferiore su GPU. Indipendente dalla nitidezza.",
-          "Upscales lower-resolution video on the GPU. Independent from sharpening."));
-    static constexpr const char* kUpscalerIds[] = {
-        "off", "lanczos", "fsr1", "fsrcnnx",
-        "a4k_restore_fsr1", "a4k_restore_lanczos",
-        "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
-        "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
-        "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
-        "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
-    };
-    int upscaler_idx = 0;
-    for (int i = 0; i < int(std::size(kUpscalerIds)); ++i) {
-        if (settings_.video_upscaler == kUpscalerIds[i]) { upscaler_idx = i; break; }
-    }
-    choice(VideoUpscaler, {
-        t("Disattivato (Bilineare)", "Off (Bilinear)"),
-        "Lanczos-2", "AMD FSR 1.0 (EASU)", "FSRCNNX x2 (Live-Action)",
-        "Anime4K Restore + FSR 1.0", "Anime4K Restore + Lanczos-2",
-        "Anime4K A (Fast)", "Anime4K B (Fast)", "Anime4K C (Fast)",
-        "Anime4K A+A (Fast)", "Anime4K B+B (Fast)", "Anime4K C+A (Fast)",
-        "Anime4K A (HQ)", "Anime4K B (HQ)", "Anime4K C (HQ)",
-        "Anime4K A+A (HQ)", "Anime4K B+B (HQ)", "Anime4K C+A (HQ)"
-    }, upscaler_idx);
+    row(VideoUpscaler, "video_upscaler", t("Livelli di upscaling", "Upscaling layers"),
+        t("Applica i livelli in ordine, dall'alto verso il basso.", "Apply layers in order, from top to bottom."),
+        upscaling::summary(settings_.video_upscaler, italian));
     row(VideoSharpening, "video_sharpening", t("Nitidezza video (CAS)", "Video sharpening (CAS)"),
         t("Passaggio finale AMD FidelityFX CAS applicato sopra qualsiasi upscaler (o da solo).",
           "Final AMD FidelityFX CAS pass applied on top of any upscaler (or standalone)."));
@@ -307,6 +324,15 @@ void App::settings_refresh() {
     row(VideoGamma, "video_gamma", t("Gamma video", "Video gamma"),
         t("Regola la curva gamma dei mezzitoni.", "Adjusts midtone gamma curve."));
     slider(VideoGamma, float(settings_.video_gamma), 50, 150, 5, "%");
+    row(OledDimmer, "oled_dimmer_minutes", t("Oscuramento pausa OLED", "OLED pause dimmer"),
+        t("Oscura lo schermo dopo un'inattività prolungata in pausa, per proteggere i pannelli OLED. Qualsiasi pulsante lo riattiva senza altre azioni.",
+          "Dims the screen after a long idle pause to protect OLED panels. Any button wakes it without doing anything else."));
+    {
+        int dim_idx = 2;
+        for (int i = 0; i < 5; i++) if (oled_dimmer_choices[i] == settings_.oled_dimmer_minutes) dim_idx = i;
+        choice(OledDimmer, {t("Disattivato", "Off"), t("1 minuto", "1 minute"), t("2 minuti", "2 minutes"),
+                            t("5 minuti", "5 minutes"), t("10 minuti", "10 minutes")}, dim_idx);
+    }
     row(DiagServer, "diagnostics_server", t("Server di diagnostica", "Diagnostics server"),
         t("Pubblica il registro dell'app via HTTP sulla porta 9029, per i test da un computer sulla stessa rete. Nessuna autenticazione: solo in casa.",
           "Serves the app log over HTTP on port 9029, for testing from a computer on the same network. No authentication: home networks only."));
@@ -326,6 +352,7 @@ void App::set_setting_value(int row, float value) {
         settings_.ui_language_mode = n == 1 ? "en" : n == 2 ? "it" : "auto";
         settings_.ui_language = resolve_ui_language(settings_.ui_language_mode, system_ui_language_); break;
     case DateFormat: { const char* values[] = {"short", "long", "numeric", "iso"}; settings_.date_format = values[std::clamp(n, 0, 3)]; break; }
+    case TimeFormat: settings_.use_24_hour_clock = n == 0; break;
     case TorrentSpeed:
         settings_.torrent_speed_profile = std::clamp(n, 0, 2);
         bt::Engine::get().set_speed_profile(static_cast<bt::SpeedProfile>(settings_.torrent_speed_profile));
@@ -342,6 +369,14 @@ void App::set_setting_value(int row, float value) {
     case NextEpisodeDelay: settings_.next_episode_delay_seconds = next_episode_delays[std::clamp(n, 0, 5)]; break;
     case SeekStep: settings_.seek_seconds = std::clamp(n, 5, 60); break;
     case ShoulderSeekStep: settings_.shoulder_seek_seconds = std::clamp(n, 5, 300); break;
+    case StickSeekMultiplier:
+        settings_.max_stick_seek_multiplier = Settings::seek_multipliers[std::clamp(n, 0, int(std::size(Settings::seek_multipliers)) - 1)];
+        break;
+    case HttpConnections: settings_.http_stream_connections = std::clamp(n, 0, 5) + 1; break;
+    case SingleReadAhead:
+        settings_.single_read_ahead_mib = 16 << std::clamp(n, 0, 3);
+        NetStream::set_single_read_ahead(settings_.single_read_ahead_mib);
+        break;
     case StreamCache:
         settings_.stream_cache_mode = std::clamp(n, 0, 2);
         NetStream::set_cache_mode(static_cast<NetStream::CacheMode>(settings_.stream_cache_mode));
@@ -383,7 +418,9 @@ void App::set_setting_value(int row, float value) {
     case VideoContrast: settings_.video_contrast = std::clamp(n, 50, 150); break;
     case VideoSaturation: settings_.video_saturation = std::clamp(n, 0, 200); break;
     case VideoGamma: settings_.video_gamma = std::clamp(n, 50, 150); break;
+    case AudioDelay: settings_.audio_delay_ms = std::clamp(int(std::lround(n / 50.0)) * 50, -5000, 5000); if (watching_) player_.set_audio_delay(int64_t(settings_.audio_delay_ms) * 1000); break;
     case DiagServer: settings_.diagnostics_server = n != 0; break;
+    case OledDimmer: settings_.oled_dimmer_minutes = oled_dimmer_choices[std::clamp(n, 0, 4)]; break;
     default: return;
     }
     save_settings(); settings_refresh();
@@ -410,24 +447,20 @@ void App::set_subtitle_setting(const std::string& id, float value) {
     if (row >= 0) set_setting_value(row, value);
 }
 
+void App::set_audio_delay_ms(int ms) {
+    set_setting_value(AudioDelay, float(ms));
+    dirty_all();
+}
+
 void App::set_video_setting(const std::string& id, float value) {
     if (!std::isfinite(value)) return;
-    if (id == "video_compare") {
-        static constexpr const char* kCompareValues[] = {
-            "none", "off", "lanczos", "fsr1", "fsrcnnx",
-            "a4k_restore_fsr1", "a4k_restore_lanczos",
-            "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
-            "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
-            "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
-            "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
-        };
-        const int idx = std::clamp(int(std::lround(value)), 0, int(std::size(kCompareValues)) - 1);
-        w_video_compare = kCompareValues[idx];
+    if (id == "video_split_pct") {
+        w_video_split_pct = std::clamp(int(std::lround(value)), 10, 90);
         dirty_all();
         return;
     }
-    if (id == "video_split_pct") {
-        w_video_split_pct = std::clamp(int(std::lround(value)), 10, 90);
+    if (id == "sleep_timer") {
+        set_sleep_timer_mode(int(std::lround(value)));
         dirty_all();
         return;
     }
@@ -440,6 +473,7 @@ void App::set_video_setting(const std::string& id, float value) {
     else if (id == "video_contrast") row = VideoContrast;
     else if (id == "video_saturation") row = VideoSaturation;
     else if (id == "video_gamma") row = VideoGamma;
+    else if (id == "audio_delay_ms") row = AudioDelay;
     if (row >= 0) {
         set_setting_value(row, value);
         dirty_all();
@@ -447,31 +481,135 @@ void App::set_video_setting(const std::string& id, float value) {
 }
 
 void App::set_video_upscaler(const std::string& preset) {
-    static constexpr const char* kAllowed[] = {
-        "off", "lanczos", "fsr1", "fsrcnnx",
-        "a4k_restore_fsr1", "a4k_restore_lanczos",
-        "a4k_a_fast", "a4k_b_fast", "a4k_c_fast",
-        "a4k_aa_fast", "a4k_bb_fast", "a4k_ca_fast",
-        "a4k_a_hq", "a4k_b_hq", "a4k_c_hq",
-        "a4k_aa_hq", "a4k_bb_hq", "a4k_ca_hq"
-    };
-    std::string normalized = preset;
-    if (normalized == "anime4k_fast") normalized = "a4k_a_fast";
-    else if (normalized == "anime4k_hq") normalized = "a4k_a_hq";
-    bool valid = false;
-    for (const char* name : kAllowed) {
-        if (normalized == name) { valid = true; break; }
-    }
-    settings_.video_upscaler = valid ? normalized : "off";
+    settings_.video_upscaler = upscaling::normalize(preset);
     save_settings();
     settings_refresh();
     dirty_all();
 }
 
+std::string& App::upscaling_stack(UpscalingTarget target) {
+    if (target == UpscalingTarget::Left) return w_video_left;
+    if (target == UpscalingTarget::Right) return w_video_right;
+    return settings_.video_upscaler;
+}
+
+void App::toggle_video_compare() {
+    w_video_compare = !w_video_compare;
+    if (w_video_compare && !w_video_compare_initialized) {
+        w_video_right = settings_.video_upscaler;
+        w_video_compare_initialized = true;
+    }
+    dirty_all();
+}
+
+void App::apply_comparison(UpscalingTarget target) {
+    set_video_upscaler(upscaling_stack(target));
+    show_toast(settings_.ui_language == "it" ? "Livelli di upscaling salvati" : "Upscaling layers saved");
+}
+
+void App::save_upscaling_stack(UpscalingTarget target, const std::vector<std::string>& layers) {
+    const auto value = upscaling::normalize(join(layers, ","));
+    if (target == UpscalingTarget::Current) set_video_upscaler(value);
+    else {
+        upscaling_stack(target) = value;
+        dirty_all();
+    }
+}
+
+void App::open_upscaling_editor(UpscalingTarget target, int focused) {
+    const bool italian = settings_.ui_language == "it";
+    const auto layers = upscaling::unpack(upscaling_stack(target));
+    const int count = static_cast<int>(layers.size());
+    std::vector<std::string> options;
+    for (int i = 0; i < count; ++i)
+        options.push_back((italian ? "Livello " : "Layer ") + std::to_string(i + 1) + "  ·  " +
+                          upscaling::label(layers[i], italian));
+    if (count < upscaling::max_layers) options.push_back(italian ? "+ Aggiungi livello" : "+ Add layer");
+    const char* title = italian ? "Livelli di upscaling" : "Upscaling layers";
+    if (target == UpscalingTarget::Left)
+        title = italian ? "Livelli a sinistra" : "Left comparison layers";
+    if (target == UpscalingTarget::Right)
+        title = italian ? "Livelli a destra" : "Right comparison layers";
+    open_dropdown(title, options, focused, [this, target](int selected) {
+        open_upscaling_categories(target, selected);
+    });
+    for (auto& option : dd_options) option.active = false;
+    for (int i = 0; i < count; ++i) {
+        if (const auto* filter = upscaling::find(layers[i])) {
+            dd_options[i].description = italian ? filter->description_it : filter->description;
+            dd_options[i].detail = upscaling::cost_label(filter->cost, italian);
+        }
+    }
+    if (count > 0 && count < upscaling::max_layers)
+        dd_options.back().description = italian ? "Aggiunge un filtro dopo l'ultimo livello."
+                                               : "Adds a filter after the last layer.";
+    if (count == 0)
+        dd_options.front().description = italian ? "Filtri disattivati. Ridimensionamento bilineare predefinito."
+                                                 : "Filters off. Default bilinear scaling.";
+}
+
+void App::open_upscaling_categories(UpscalingTarget target, int layer) {
+    const bool italian = settings_.ui_language == "it";
+    const auto layers = upscaling::unpack(upscaling_stack(target));
+    std::vector<std::string> options{italian ? "Uso generale" : "General purpose", "Live action", "Anime"};
+    if (layer < static_cast<int>(layers.size()))
+        options.push_back(italian ? "Elimina livello" : "Delete layer");
+    open_dropdown(italian ? "Scegli filtro" : "Choose a filter", options, 0,
+                  [this, target, layer, layers = layers](int selected) mutable {
+        if (selected < 3) open_upscaling_category(target, layer, selected);
+        else {
+            layers.erase(layers.begin() + layer);
+            save_upscaling_stack(target, layers);
+            open_upscaling_editor(target, layer);
+        }
+    });
+    for (auto& option : dd_options) option.active = false;
+    dd_options[0].description = italian ? "Filtri di ridimensionamento per la maggior parte dei video."
+                                       : "Resizing filters for most videos. Start here for a lighter GPU load.";
+    dd_options[1].description = italian ? "Filtri per migliorare i dettagli nelle riprese dal vivo."
+                                       : "Filters for bringing out faces and textures in live-action footage.";
+    dd_options[2].description = italian ? "Filtri per contorni disegnati e artefatti di compressione negli anime."
+                                       : "Filters designed for drawn outlines and compression artifacts in anime.";
+    if (dd_options.size() > 3)
+        dd_options.back().description = italian ? "Rimuove questo filtro dalla sequenza."
+                                               : "Removes this filter from the stack.";
+    dd_back_ = [this, target, layer] { open_upscaling_editor(target, layer); };
+}
+
+void App::open_upscaling_category(UpscalingTarget target, int layer, int group) {
+    const bool italian = settings_.ui_language == "it";
+    const auto stack = upscaling::unpack(upscaling_stack(target));
+    std::vector<std::string> labels, ids;
+    std::vector<const upscaling::Layer*> filters;
+    int selected = -1;
+    for (const auto& filter : upscaling::layers) {
+        if (static_cast<int>(filter.group) != group) continue;
+        if (layer < static_cast<int>(stack.size()) && stack[layer] == filter.id)
+            selected = static_cast<int>(ids.size());
+        ids.push_back(filter.id);
+        labels.push_back(filter.label);
+        filters.push_back(&filter);
+    }
+    const char* titles[] = {italian ? "Uso generale" : "General purpose", "Live action", "Anime"};
+    open_dropdown(titles[group], labels, selected, [this, target, layer, ids](int choice) {
+        auto updated = upscaling::unpack(upscaling_stack(target));
+        if (layer == static_cast<int>(updated.size())) updated.push_back(ids[choice]);
+        else updated[layer] = ids[choice];
+        save_upscaling_stack(target, updated);
+        open_upscaling_editor(target, layer);
+    });
+    for (std::size_t i = 0; i < filters.size(); ++i) {
+        dd_options[i].description = italian ? filters[i]->description_it : filters[i]->description;
+        dd_options[i].detail = upscaling::cost_label(filters[i]->cost, italian);
+    }
+    dd_back_ = [this, target, layer] { open_upscaling_categories(target, layer); };
+}
+
 void App::settings_button(Btn button) {
     if (button == Btn::Up) { if (s_sel > 0) --s_sel; }
     else if (button == Btn::Down) { if (s_sel + 1 < Count) ++s_sel; }
-    else if (button == Btn::Circle || button == Btn::Left) { zone = "content"; }
+    else if (button == Btn::Circle) { set_view("home"); }
+    else if (button == Btn::Left) { zone = "content"; }
     else if (button == Btn::Cross && s_sel >= 0 && s_sel < int(s_rows.size())) {
         const auto setting = s_rows[s_sel];
         if (setting.kind == "toggle") set_setting_value(s_sel, setting.on ? 0 : 1);
@@ -490,6 +628,8 @@ void App::settings_button(Btn button) {
             break;
         case SubLangs:
         case AudioLangs: open_language_checklist(s_sel == AudioLangs); break;
+        case VideoUpscaler: open_upscaling_editor(UpscalingTarget::Current); break;
+        case SamsungTv: open_samsung_tv_settings(); break;
         case DateComponents: open_date_checklist(); break;
         case DownloadDirectory: open_download_directory_picker(); break;
         case Addons: set_view("addons"); break;
@@ -499,6 +639,87 @@ void App::settings_button(Btn button) {
         }
     }
     settings_refresh();
+}
+
+void App::open_samsung_tv_settings() {
+    if (samsung_pair_busy_) return;
+    const bool it = settings_.ui_language == "it";
+    if (settings_.samsung_tv_address.empty()) {
+        discover_samsung_tvs();
+        return;
+    }
+    open_dropdown(it ? "Volume TV Samsung" : "Samsung TV volume", {
+        it ? "Cerca TV" : "Find TVs", it ? "Silenzia / riattiva" : "Toggle mute",
+        it ? "Dissocia TV" : "Forget TV"}, 0, [this](int selected) {
+        if (selected == 0) discover_samsung_tvs();
+        else if (selected == 1) send_samsung_tv_key(samsung_tv::Key::Mute);
+        else {
+            settings_.samsung_tv_address.clear();
+            settings_.samsung_tv_token.clear();
+            samsung_tv_.reset();
+            save_settings();
+            settings_refresh();
+        }
+    });
+}
+
+void App::discover_samsung_tvs() {
+    if (samsung_pair_busy_) return;
+    samsung_pair_busy_ = true;
+    settings_refresh();
+    const auto profile = active_user_profile();
+    const bool it = settings_.ui_language == "it";
+    show_toast(it ? "Ricerca TV Samsung…" : "Finding Samsung TVs…");
+    g_tasks.run<std::vector<std::string>>(samsung_tv::discover, [this, profile, it](auto& addresses) {
+        samsung_pair_busy_ = false;
+        settings_refresh();
+        if (profile != active_user_profile() || view != "settings" || dd_visible) return;
+        if (addresses.empty()) {
+            show_toast(it ? "Nessuna TV Samsung trovata sulla rete." : "No Samsung TVs found on this network.");
+            return;
+        }
+        open_dropdown(it ? "Scegli una TV Samsung" : "Choose a Samsung TV", addresses, 0,
+                      [this, addresses](int i) { pair_samsung_tv(addresses.at(size_t(i))); });
+    });
+}
+
+void App::pair_samsung_tv(const std::string& address) {
+    if (samsung_pair_busy_) return;
+    samsung_pair_busy_ = true;
+    settings_refresh();
+    const auto profile = active_user_profile();
+    const bool it = settings_.ui_language == "it";
+    show_toast(it ? "Seleziona Consenti sulla TV Samsung." : "Select Allow on the Samsung TV.", 35);
+    auto remote = std::make_shared<samsung_tv::Remote>(address, "");
+    g_tasks.run<bool>([remote] { return remote->connect(true); },
+                      [this, remote, address, profile, it](bool paired) {
+        samsung_pair_busy_ = false;
+        if (profile == active_user_profile()) {
+            if (paired) {
+                settings_.samsung_tv_address = address;
+                settings_.samsung_tv_token = remote->token();
+                samsung_tv_ = remote;
+                save_settings();
+            }
+            show_toast(paired ? (it ? "TV Samsung associata." : "Samsung TV paired.") :
+                       (it ? "Associazione non riuscita. Riprova e seleziona Consenti sulla TV." :
+                             "Pairing failed. Try again and select Allow on the TV."));
+        }
+        settings_refresh();
+    });
+}
+
+void App::send_samsung_tv_key(samsung_tv::Key key) {
+    if (settings_.samsung_tv_address.empty() || samsung_volume_busy_) return;
+    if (!samsung_tv_)
+        samsung_tv_ = std::make_shared<samsung_tv::Remote>(settings_.samsung_tv_address, settings_.samsung_tv_token);
+    samsung_volume_busy_ = true;
+    auto remote = samsung_tv_;
+    g_tasks.run<bool>([remote, key] { return remote->send(key); }, [this, remote](bool sent) {
+        samsung_volume_busy_ = false;
+        if (!sent && samsung_tv_ == remote)
+            show_toast(settings_.ui_language == "it" ? "La TV Samsung non risponde." : "Samsung TV didn’t respond.");
+    });
 }
 
 void App::open_download_directory_picker() {

@@ -18,6 +18,8 @@
 #include "player.h"
 #include "media_commands.h"
 #include "playback_progress.h"
+#include "samsung_tv.h"
+#include "skip_segments.h"
 #include "stremio.h"
 #include "tasks.h"
 #include "subtitles.h"
@@ -66,6 +68,7 @@ struct UiStream {
 	int64_t seeders = -1;
 	std::string type, quality, size;
 	bool cached = false;
+	std::vector<std::string> release_tags;
 };
 struct UiDownload {
 	std::string id, title, subtitle, image, status, size, speed;
@@ -91,7 +94,7 @@ struct UiDownloadGroup {
 struct UiMenuItem {
 	std::string label;
 	bool active = false;
-	std::string lang;
+	std::string lang, description, detail;
 };
 struct UiKey {
 	std::string label;
@@ -129,12 +132,15 @@ struct BoardRow {
 };
 
 struct Settings {
+	std::string samsung_tv_address, samsung_tv_token;
 	// Legacy desktop configuration. Native PS5 playback always uses its own
 	// torrent engine and never routes through this optional desktop server.
 	std::string server_url;
 	bool builtin_torrents = true;
 	int torrent_speed_profile = 2; // 0 Balanced, 1 Fast, 2 Ultra fast
 	int stream_cache_mode = 0;     // 0 Memory (128 MB), 1 Memory (256 MB), 2 Storage (Disk)
+	int http_stream_connections = 1;
+	int single_read_ahead_mib = 32;
 	std::string download_directory;
 	int download_sort = 2; // Title A-Z, newest release year, newest download.
 	std::string subtitle_langs = "ita, eng";
@@ -147,7 +153,10 @@ struct Settings {
 	bool autoplay_next = true;
 	int next_episode_delay_seconds = 15;
 	bool reduced_motion = false, ui_sounds = true, high_contrast = false, show_stats = false;
+	int audio_delay_ms = 0;           // -5000..5000 (step 50), positive delays audio
 	int sound_volume = 35, subtitle_offset_ms = 0, seek_seconds = 10, shoulder_seek_seconds = 60;
+	static constexpr int seek_multipliers[] = {1, 2, 4, 8, 16, 32};
+	int max_stick_seek_multiplier = 8;
 	int media_volume = playback_volume::default_percent;
 	int display_resolution = -1;  // Automatic (PS5); 0/1/2 are explicit 1080p/1440p/2160p.
 	int display_refresh = 0;  // Off, automatic, playback only.
@@ -160,10 +169,12 @@ struct Settings {
 	int video_contrast = 100;         // 50..150 (step 5)
 	int video_saturation = 100;       // 0..200 (step 5)
 	int video_gamma = 100;            // 50..150 (step 5)
+	int oled_dimmer_minutes = 2;       // 0 off, 1, 2, 5, 10: dim the paused picture after this idle time
 	std::string video_aspect = "fit"; // fit, fill, stretch, zoom_110, zoom_120
 	bool diagnostics_server = false;  // HTTP log server on port 9029, for testing from a computer
 	int date_components = 15;  // Weekday, day, month, year; zero hides the date.
 	std::string date_format = "short";
+	bool use_24_hour_clock = true;
 	bool controller_ambient_light = true;
 	std::string ui_language = "en", ui_language_mode = "auto";
 	std::vector<std::string> extra_addons;
@@ -185,7 +196,11 @@ public:
 	void on_button(Btn b);
 	void on_media_command(MediaCommand command);
 	void on_playback_stick(float x, float y, bool usable = true);
+	void seek_playback_steps(int steps);
 	void open_search();  // show search and its keyboard; query begins only on submit
+	int section_index() const;
+	void select_section(int index);
+	void detail_select_source(int index);
 	void request_login_code();  // replace the current link; ignore while a request is pending
 	void on_text(const std::string& utf8);  // text from the keyboard dialog
 	void input_submit();                     // its Done (a Return key)
@@ -193,12 +208,15 @@ public:
 	void set_setting_value(int row, float number);
 	void set_subtitle_setting(const std::string& id, float value);
 	void set_video_setting(const std::string& id, float value);
+	void set_audio_delay_ms(int ms);
 	void set_video_upscaler(const std::string& preset);
+	void set_sleep_timer_mode(int mode);
 	const Settings& settings() const { return settings_; }
 	bool take_video_frame(Player::VideoFrame& frame) { return watching_ && player_.take_frame(frame); }
 	std::string audio_output_status() const { return player_.audio_output_status(); }
 	double source_video_fps() const { return watching_ ? player_.source_fps() : 0; }
 	bool audio_passthrough_active() const { return player_.audio_passthrough_active(); }
+	int64_t audio_delay_us() const { return player_.audio_delay(); }
 	void video_frame_presented();  // Called only after a successful GPU upload.
 	void video_frame_rejected();
 	void cancel_input() { if (input_visible_) input_finish(false); }
@@ -210,6 +228,8 @@ public:
 	void update_home_startup(bool textures_ready);
 	bool wants_exit() const { return exit_; }
 	bool watching() const { return watching_; }
+	bool watching_series() const;
+	void offer_next_episode();
 	bool text_entry_active() const { return input_visible_; }
 	bool download_relocation_active() const;
 	std::pair<std::string, std::string> ambient_artwork() const;
@@ -273,7 +293,7 @@ public:
 	std::string d_background, d_logo, d_name, d_runtime, d_year, d_imdb, d_genres, d_cast, d_directors,
 	    d_description, d_resume;
 	bool d_series = false;
-	bool d_in_library = false, d_library_focus = false;
+	bool d_in_library = false;
 	std::string d_zone = "streams", d_season_label;
 	std::vector<UiEpisode> d_episodes;
 	int d_episode_sel = 0;
@@ -291,11 +311,21 @@ public:
 	std::string w_sub_rml, w_sub_size = "sub-m";
 	bool info_visible = true, w_buffering = false, w_paused = false, menu_visible = false;
 	bool w_volume_visible = false;
+	std::optional<samsung_tv::Key> w_tv_volume_action;
 	// Seconds of conservatively verified local media. -1 means unrestricted.
 	double w_seekable_until = -1;
 	std::string w_buffer_text, w_title, w_subtitle, w_progress = "0%", w_time, w_duration, w_tracks, w_stats;
-	std::string w_video_compare = "none"; // in-session split-screen left preset ("none" = off)
+	enum class UpscalingTarget { Current, Left, Right };
+	bool w_video_compare = false;
+	bool w_video_compare_initialized = false;
+	std::string w_video_left = "off", w_video_right = "off";
+	void toggle_video_compare();
+	void open_upscaling_editor(UpscalingTarget target, int focused = 0);
+	void apply_comparison(UpscalingTarget target);
 	int w_video_split_pct = 50;           // 10..90 (step 5), in-session split divider %
+	bool w_oled_dimmed = false;
+	int w_sleep_timer_mode = 0;
+	std::string w_sleep_status;
 	int m_col = 0;
 	std::vector<UiMenuItem> m_audio, m_subs;
 	int m_audio_sel = 0, m_sub_sel = 0;
@@ -303,6 +333,10 @@ public:
 
 	bool launch_visible = false;
 	bool next_episode_visible = false;
+	// Container chapters and the active intro/outro prompt ("" / -1 when none).
+	std::vector<Player::Chapter> w_chapters;
+	std::string w_skip_label;
+	double w_skip_target = -1;
 	int next_episode_seconds = 0, next_episode_sel = 0;
 	std::string next_episode_title, next_episode_label, next_episode_thumb;
 	std::string launch_image, launch_logo, launch_title, launch_status;
@@ -325,9 +359,10 @@ public:
 	int login_seconds_remaining = 0;
 	std::string login_qr, login_link, login_code, login_status;
 
-	// Text entry through the PS5's own keyboard dialog (app_settings.cpp).
-	bool input_visible_ = false, input_shown_ = false;
+	// Shared text-entry state for the app keyboard and the PS5 Search dialog.
+	bool input_visible_ = false, system_keyboard_visible = false;
 	double input_opened_ = 0;
+	bool input_requests_system_keyboard = false;
 	std::string input_value;
 	std::string input_title, input_hint;
 
@@ -456,7 +491,6 @@ private:
 	void detail_set_season(int idx);
 	void detail_load_streams(const std::string& video_id);
 	void detail_refresh_streams();
-	void detail_select_source(int index);
 	void detail_button(Btn b);
 	void detail_toggle_library();
 	void detail_close();
@@ -485,6 +519,11 @@ private:
 	int t_gen_ = 0;
 	bool watched(const std::string& video_id) const;
 	void toggle_watched(const std::string& video_id);
+	// Stremio state.watched bitfield sync (series) and flaggedWatched (movies).
+	std::vector<std::string> detail_canonical_video_ids(const std::string& media_id) const;
+	void hydrate_watched_from_library();
+	bool encode_watched_state(json& state, const std::string& media_id) const;
+	void sync_watched_to_library(const std::string& media_id);
 	std::string episode_label(const Video& v) const;
 	const Video* detail_next_episode(const std::string& video_id) const;
 	bool detail_select_episode(const std::string& video_id);
@@ -492,6 +531,12 @@ private:
 	// app_settings.cpp
 	void enter_settings();
 	void settings_refresh();
+	void open_samsung_tv_settings();
+	void discover_samsung_tvs();
+	void pair_samsung_tv(const std::string& address);
+	void send_samsung_tv_key(samsung_tv::Key key);
+	std::shared_ptr<samsung_tv::Remote> samsung_tv_;
+	bool samsung_pair_busy_ = false, samsung_volume_busy_ = false;
 	void settings_button(Btn b);
 	void open_download_directory_picker();
 	void close_download_directory_picker(bool shutting_down = false);
@@ -510,6 +555,7 @@ private:
 	void login_close();
 	void login_done(const std::string& auth_key);
 	void sign_out();
+	void open_search_input();
 	void open_input(const std::string& title, const std::string& value, const std::string& hint,
 	                std::function<void(const std::string&)> done);
 	void input_poll();
@@ -520,6 +566,10 @@ private:
 	void watch_start(const std::string& url, const std::vector<std::string>& headers, double start,
 	                 const std::string& title, const std::string& subtitle, bool direct = false);
 	void watch_update();
+	void watch_idle_update(double now);   // OLED pause dimmer
+	void watch_sleep_update(double now);  // sleep timer countdown
+	void watch_reset_idle_sleep();
+	bool watch_wake_dimmer();             // true when the input was consumed to wake the screen
 	void watch_button(Btn b);
 	void watch_seek(double target);
 	void watch_stop(bool ended);
@@ -546,8 +596,10 @@ private:
 	std::optional<NextEpisodeTarget> watch_find_next_episode() const;
 	void watch_open_episode(const std::string& id, const std::string& download_id,
 	                        const std::string& binge, const std::string& addon, bool direct);
-	void watch_skip_to_next_episode();  // R3 during playback
+	void watch_skip_to_next_episode();
 	bool w_ended_handled_ = false;
+	std::vector<SkipSegment> w_skip_segments_;
+	void watch_skip_segment();  // Triangle while a skip prompt is shown
 	std::string next_episode_id_, next_episode_series_, next_episode_from_, next_episode_download_id_;
 	int next_episode_account_generation_ = 0;
 	double next_episode_deadline_ = 0;
@@ -653,6 +705,11 @@ private:
 
 	// Dropdown
 	std::function<void(int)> dd_chosen_;
+	std::function<void()> dd_back_;
+	std::string& upscaling_stack(UpscalingTarget target);
+	void save_upscaling_stack(UpscalingTarget target, const std::vector<std::string>& layers);
+	void open_upscaling_categories(UpscalingTarget target, int layer);
+	void open_upscaling_category(UpscalingTarget target, int layer, int group);
 	uint64_t dd_generation_ = 0;
 
 	// Login
@@ -701,6 +758,9 @@ private:
 	std::vector<WatchSub> w_subs_;
 	int w_sub_active_ = -1;      // index in w_subs_, -1 off
 	double w_sub_delay_ = 0;
+	double w_pause_idle_since_ = 0;
+	double w_sleep_timer_until_ = 0;
+	bool w_sleep_warned_ = false;
 	bool w_menu_built_ = false;
 	bool w_auto_sub_done_ = false;
 	int w_gen_ = 0;

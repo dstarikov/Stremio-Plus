@@ -604,6 +604,7 @@ void App::addons_button(Btn b) {
 void App::open_dropdown(const std::string& title, const std::vector<std::string>& options, int active,
                         std::function<void(int)> chosen) {
 	dd_multiselect = false;
+	dd_back_ = nullptr;
 	dd_title = title;
 	dd_options.clear();
 	for (size_t i = 0; i < options.size(); i++) dd_options.push_back({options[i], int(i) == active});
@@ -638,12 +639,15 @@ void App::dropdown_button(Btn b) {
 		if (fn && sel >= 0 && sel < int(dd_options.size())) fn(sel);
 		break;
 	}
-	case Btn::Circle:
+	case Btn::Circle: {
+		auto back = std::move(dd_back_);
 		++dd_generation_;
 		dd_visible = false;
 		dd_multiselect = false;
 		dd_chosen_ = nullptr;
+		if (back) back();
 		break;
+	}
 	default: break;
 	}
 	dirty_all();

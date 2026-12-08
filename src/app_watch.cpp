@@ -128,6 +128,7 @@ void App::choose_playback_start(const std::string& title, double resume,
 void App::watch_start(const std::string& url, const std::vector<std::string>& headers, double start,
                       const std::string& title, const std::string& subtitle, bool direct) {
 	watch_cancel_next_episode();
+	watch_reset_idle_sleep();
 	w_ended_handled_ = false;
 	if (w_sub_cancel_) w_sub_cancel_->store(true);
 	w_sub_cancel_ = std::make_shared<std::atomic<bool>>(false);
@@ -138,7 +139,7 @@ void App::watch_start(const std::string& url, const std::vector<std::string>& he
 	w_sub_hash_pending_ = false;
 	Player::Options o;
 	o.url = url;
-	o.parallel = direct;
+	o.http_connections = direct ? settings_.http_stream_connections : 1;
 	o.headers = headers;
 	o.start = start;
 	o.audio_langs = pref_audio_langs();
@@ -147,10 +148,12 @@ void App::watch_start(const std::string& url, const std::vector<std::string>& he
 	o.growing_download = w_growing_download_;
 	o.progressive_resume_limit = w_growing_download_ ? start : 0;
 	if (before_playback) before_playback();
+	player_.set_audio_delay(int64_t(settings_.audio_delay_ms) * 1000);
 	player_.open(o);
 
 	watching_ = true;
 	w_volume_stick_.reset();
+	w_tv_volume_action.reset();
 	w_volume_visible = false;
 	w_volume_until_ = 0;
 	launch_visible = true;
@@ -186,6 +189,7 @@ void App::watch_start(const std::string& url, const std::vector<std::string>& he
 	w_time = format_time(start);
 	w_duration.clear();
 	w_tracks.clear();
+	w_chapters.clear(); w_skip_segments_.clear(); w_skip_label.clear(); w_skip_target = -1;
 	w_stats.clear();
 	watch_add_subtitles(w_stream_.subtitles);
 	watch_load_addon_subtitles();
@@ -301,6 +305,9 @@ void App::watch_update() {
 	double now = now_seconds();
 	Player::State st = player_.state();
 	watch_volume_update(now);
+	watch_idle_update(now);
+	watch_sleep_update(now);
+	if (!watching_) return;  // the sleep timer may have stopped playback
 	player_.log_stats();
 
 	if (st == Player::State::Failed) {
@@ -324,6 +331,29 @@ void App::watch_update() {
 	if (seek_limit != w_seekable_until) {
 		w_seekable_until = seek_limit;
 		dirty("w_seekable_until");
+	}
+	{
+		auto chapters = player_.chapters();
+		if (chapters.size() != w_chapters.size()) {
+			w_chapters = std::move(chapters);
+			w_skip_segments_ = detect_skip_segments(w_chapters, player_.duration());
+			dirty("w_chapters");
+		}
+		std::string label;
+		double target = -1;
+		if (!w_skip_segments_.empty() && !launch_visible) {
+			if (const SkipSegment* seg = active_skip_segment(w_skip_segments_, player_.position())) {
+				const bool it = settings_.ui_language == "it";
+				if (seg->kind == SkipKind::Intro) label = it ? "Salta intro" : "Skip Intro";
+				else label = it ? "Salta outro" : "Skip Outro";
+				target = seg->end;
+			}
+		}
+		if (label != w_skip_label || target != w_skip_target) {
+			w_skip_label = std::move(label);
+			w_skip_target = target;
+			dirty("w_skip_label");
+		}
 	}
 	if (launch_visible) {
 		std::string s;
@@ -399,6 +429,12 @@ void App::watch_update() {
 		w_time = format_time(pos);
 		w_duration = dur > 0 ? format_time(dur) : "";
 		std::string bt = buffering && !launch_visible ? "Buffering " + std::to_string(pct) + "%" : "";
+		if (const auto attempt = player_.seek_retry_attempt(); attempt && !launch_visible)
+			bt = (settings_.ui_language == "it" ? "Nuovo tentativo dopo il salto: " : "Retrying seek: ") +
+			     std::to_string(attempt);
+		if (const auto seconds = player_.reconnect_wait_seconds(); seconds && !launch_visible)
+			bt = (settings_.ui_language == "it" ? "Riconnessione tra " : "Reconnecting in ") +
+			     std::to_string(seconds) + " s";
 		bool show_buf = !bt.empty() && w_started_;
 		if (show_buf != w_buffering || bt != w_buffer_text) {
 			w_buffering = show_buf;
@@ -451,9 +487,11 @@ void App::watch_update() {
 
 void App::watch_stop(bool ended) {
 	watch_cancel_next_episode();
+	watch_reset_idle_sleep();
 	if (watching_ && w_started_ && !ended && !w_ended_handled_) watch_save_progress(true);
 	if (ended && !w_video_id_.empty() && watched_.insert(w_video_id_).second) {
 		save_progress();
+		sync_watched_to_library(w_item_.id);
 	}
 	w_gen_++;
 	if (w_sub_cancel_) w_sub_cancel_->store(true);
@@ -465,6 +503,7 @@ void App::watch_stop(bool ended) {
 	w_download_background_.clear(); w_download_logo_.clear();
 	watching_ = false;
 	w_volume_stick_.reset();
+	w_tv_volume_action.reset();
 	w_volume_visible = false;
 	w_volume_until_ = 0;
 	w_frame_presented_ = false;
@@ -478,7 +517,13 @@ void App::watch_stop(bool ended) {
 	w_buffering = false;
 	w_seekable_until = -1;
 	w_paused = false;
-	w_video_compare = "none";
+	w_video_compare = false;
+	w_video_compare_initialized = false;
+	w_video_left = w_video_right = "off";
+	w_chapters.clear();
+	w_skip_segments_.clear();
+	w_skip_label.clear();
+	w_skip_target = -1;
 	w_video_split_pct = 50;
 	// Back on the detail page: refresh what changed.
 	if (view == "detail") {
@@ -538,18 +583,31 @@ void App::watch_save_progress(bool final) {
 	}
 	video_progress_[video_key] = p;
 	if (finished) watched_.insert(w_video_id_);
+	// A finished series episode keeps the show in Continue Watching, pointing at
+	// the next episode (official Stremio behaviour). Movies and the last
+	// episode leave it cleanly (timeOffset 0).
+	std::string rollover_id;
+	if (finished && !w_video_id_.empty() && d_item_.id == w_item_.id && d_series && !w_offline_)
+		if (const Video* next = detail_next_episode(w_video_id_)) rollover_id = next->id;
+	const bool rollover = !rollover_id.empty();
+	if (rollover) { p.video_id = rollover_id; p.time = 1; p.duration = 0; }
 	save_progress();
 
 	double delta = w_last_saved_pos_ >= 0 ? std::max(0.0, std::min(pos - w_last_saved_pos_, kSaveEvery * 2)) : 0;
 	w_last_saved_pos_ = pos;
 
-	if (!signed_in() || w_offline_) return;
+	if (!signed_in() || w_offline_) {
+		if (final && settings_.diagnostics_server)
+			dlog("continue watching: local progress saved, signed_in=%d offline_playback=%d finished=%d",
+			     int(signed_in()), int(w_offline_), int(finished));
+		return;
+	}
 	std::string now = iso8601_now();
 	json item;
 	auto it = library_.find(w_item_.id);
 	if (it != library_.end()) {
 		item = it->second;
-		if (jbool(item, "removed") && !finished) item["temp"] = true;
+		if (jbool(item, "removed") && (!finished || rollover)) item["temp"] = true;
 		if (jstr(item, "name").empty() && !w_item_.name.empty()) item["name"] = w_item_.name;
 		if (jstr(item, "type").empty() && !w_item_.type.empty()) item["type"] = w_item_.type;
 		if (jstr(item, "poster").empty() && !w_item_.poster.empty()) item["poster"] = w_item_.poster;
@@ -568,10 +626,10 @@ void App::watch_save_progress(bool final) {
 	json& s = item["state"];
 	if (!s.is_object()) s = json::object();
 	s["lastWatched"] = now;
-	s["timeOffset"] = int64_t(finished ? 0 : pos * 1000);
-	s["duration"] = int64_t(dur * 1000);
-	s["video_id"] = w_video_id_;
-	s["timeWatched"] = int64_t(jnum(s, "timeWatched") + delta * 1000);
+	s["timeOffset"] = int64_t(rollover ? 1000 : finished ? 0 : pos * 1000);
+	s["duration"] = rollover ? 0 : int64_t(dur * 1000);
+	s["video_id"] = rollover ? rollover_id : w_video_id_;
+	s["timeWatched"] = rollover ? 0 : int64_t(jnum(s, "timeWatched") + delta * 1000);
 	s["overallTimeWatched"] = int64_t(jnum(s, "overallTimeWatched") + delta * 1000);
 	if (!s.contains("timesWatched")) s["timesWatched"] = 0;
 	if (!s.contains("flaggedWatched")) s["flaggedWatched"] = 0;
@@ -582,7 +640,23 @@ void App::watch_save_progress(bool final) {
 		if (w_item_.type == "movie") s["flaggedWatched"] = 1;
 	}
 	item["_mtime"] = now;
+	if (finished) encode_watched_state(s, w_item_.id);
 	queue_library_change(item);
+	if (rollover) refresh_home_cards();
+	if (final && settings_.diagnostics_server) {
+		const auto cards = continue_watching();
+		const auto card = std::find_if(cards.begin(), cards.end(), [this](const Item& entry) {
+			return entry.id == w_item_.id;
+		});
+		const auto watched_at = iso8601_to_ms(now);
+		const auto first_at = cards.empty() ? 0 : cards.front().last_watched;
+		dlog("continue watching: account progress queued, finished=%d removed=%d temp=%d row_index=%d "
+		     "parsed_age_ms=%lld first_newer_by_ms=%lld",
+		     int(finished), int(jbool(item, "removed")), int(jbool(item, "temp")),
+		     card == cards.end() ? -1 : int(card - cards.begin()),
+		     static_cast<long long>(now_epoch_ms() - watched_at),
+		     static_cast<long long>(first_at - watched_at));
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -598,7 +672,27 @@ void App::watch_seek(double target) {
 	player_.seek(target);
 }
 
+void App::seek_playback_steps(int steps) {
+	if (!watching_ || launch_visible || menu_visible || next_episode_visible || w_oled_dimmed) return;
+	watch_show_info();
+	watch_seek(player_.position() + double(steps) * settings_.seek_seconds);
+}
+
+void App::watch_skip_segment() {
+	const bool outro = w_skip_label.find("outro") != std::string::npos || w_skip_label.find("Outro") != std::string::npos;
+	const bool it = settings_.ui_language == "it";
+	watch_seek(w_skip_target);
+	w_skip_label.clear();
+	w_skip_target = -1;
+	dirty("w_skip_label");
+	show_toast(outro ? (it ? "Outro saltato" : "Skipped outro") : (it ? "Intro saltata" : "Skipped intro"));
+}
+
 void App::on_playback_stick(float x, float y, bool usable) {
+	if (usable && (std::fabs(x) > 0.25f || std::fabs(y) > 0.25f) && watch_wake_dimmer()) {
+		w_volume_stick_.reset();
+		return;
+	}
 	watch_volume_input(x, y, usable, now_seconds());
 }
 
@@ -610,10 +704,21 @@ void App::watch_volume_input(float x, float y, bool usable, double now) {
 		if (w_volume_visible) { w_volume_visible = false; dirty("w_volume_visible"); }
 		return;
 	}
+	const bool paired = !settings_.samsung_tv_address.empty();
 	const int direction = w_volume_stick_.update(x, y, now);
 	if (!direction) return;
+	if (paired) {
+		if (w_volume_visible) {
+			w_volume_visible = false;
+			w_tv_volume_action.reset();
+			dirty("w_volume_visible");
+		}
+		send_samsung_tv_key(direction > 0 ? samsung_tv::Key::Up : samsung_tv::Key::Down);
+		return;
+	}
 	w_volume_visible = true;
 	w_volume_until_ = now + playback_volume::indicator_seconds;
+	w_tv_volume_action.reset();
 	// An encoded receiver owns loudness. Leave both its carriers and the saved
 	// PCM volume untouched; the overlay explains where to adjust it instead.
 	if (!player_.audio_passthrough_active()) {
@@ -636,6 +741,7 @@ void App::watch_volume_update(double now) {
 
 void App::on_media_command(MediaCommand command) {
 	if (input_visible_ || login_visible || dd_visible || directory_picker_visible || download_directory_notice) return;
+	if (watch_wake_dimmer()) return;
 	if (!watching_) {
 		if (command == MediaCommand::Rewind || command == MediaCommand::Previous) on_button(Btn::L1);
 		else if (command == MediaCommand::FastForward || command == MediaCommand::Next) on_button(Btn::R1);
@@ -682,9 +788,18 @@ void App::watch_button(Btn b) {
 		}
 		return;
 	}
-	// R3 leaves this video, so there is nothing to reveal first.
 	if (b == Btn::R3) {
-		watch_skip_to_next_episode();
+		if (!settings_.samsung_tv_address.empty()) {
+			w_tv_volume_action = samsung_tv::Key::Mute;
+			w_volume_visible = true;
+			w_volume_until_ = now_seconds() + playback_volume::indicator_seconds;
+			send_samsung_tv_key(samsung_tv::Key::Mute);
+			dirty("w_volume_visible");
+		}
+		return;
+	}
+	if (b == Btn::Triangle && w_skip_target >= 0 && !menu_visible && !next_episode_visible) {
+		watch_skip_segment();
 		return;
 	}
 	watch_show_info();
@@ -692,7 +807,7 @@ void App::watch_button(Btn b) {
 	case Btn::Cross:
 	case Btn::Touchpad: player_.set_paused(!player_.paused()); break;
 	case Btn::Up:
-	case Btn::Down: break;  // reveal controls only; Options opens audio/subtitles
+	case Btn::Down: break;  // reveal controls
 	case Btn::L3: watch_seek(0); break;  // from the start
 	case Btn::Left: watch_seek(player_.position() - settings_.seek_seconds); break;
 	case Btn::Right: watch_seek(player_.position() + settings_.seek_seconds); break;
@@ -802,10 +917,12 @@ void App::watch_menu_button(Btn b) {
 		}
 		break;
 	case Btn::L2:
+		if (m_col != 1) break;
 		w_sub_delay_ -= 0.25;
 		settings_.subtitle_offset_ms = std::clamp(int(std::lround(w_sub_delay_ * 1000.0)), -10000, 10000);
 		break;
 	case Btn::R2:
+		if (m_col != 1) break;
 		w_sub_delay_ += 0.25;
 		settings_.subtitle_offset_ms = std::clamp(int(std::lround(w_sub_delay_ * 1000.0)), -10000, 10000);
 		break;
@@ -1046,9 +1163,80 @@ void App::watch_finish_episode() {
 	w_ended_handled_ = true;
 	watch_save_progress(true);
 	if (!w_video_id_.empty() && watched_.insert(w_video_id_).second) save_progress();
-	if (settings_.autoplay_next && (w_item_.type == "series" || w_item_.type == "anime" || (!w_offline_ && d_series)))
+	const bool sleep_stop = w_sleep_timer_mode == 5;
+	if (!sleep_stop && settings_.autoplay_next && (w_item_.type == "series" || w_item_.type == "anime" || (!w_offline_ && d_series)))
 		watch_offer_next_episode();
 	if (!next_episode_visible) watch_stop(true);
+	if (sleep_stop) show_toast(settings_.ui_language == "it" ? "Riproduzione fermata dal timer di spegnimento" : "Playback stopped by sleep timer", 6);
+}
+
+void App::watch_reset_idle_sleep() {
+	w_oled_dimmed = false;
+	w_pause_idle_since_ = 0;
+	w_sleep_timer_mode = 0;
+	w_sleep_timer_until_ = 0;
+	w_sleep_warned_ = false;
+	w_sleep_status.clear();
+}
+
+bool App::watch_wake_dimmer() {
+	if (!watching_) return false;
+	w_pause_idle_since_ = 0;  // any input restarts the idle measurement
+	if (!w_oled_dimmed) return false;
+	w_oled_dimmed = false;
+	dirty("w_oled_dimmed");
+	return true;
+}
+
+void App::watch_idle_update(double now) {
+	const bool eligible = watching_ && w_paused && !menu_visible && settings_.oled_dimmer_minutes > 0;
+	if (!eligible) {
+		w_pause_idle_since_ = 0;
+		if (w_oled_dimmed) { w_oled_dimmed = false; dirty("w_oled_dimmed"); }
+		return;
+	}
+	if (w_oled_dimmed) return;
+	if (w_pause_idle_since_ <= 0) { w_pause_idle_since_ = now; return; }
+	if (now - w_pause_idle_since_ >= settings_.oled_dimmer_minutes * 60.0) {
+		w_oled_dimmed = true;
+		dirty("w_oled_dimmed");
+	}
+}
+
+void App::set_sleep_timer_mode(int mode) {
+	static constexpr int kMinutes[] = {0, 15, 30, 60, 90, 0};
+	mode = std::clamp(mode, 0, 5);
+	w_sleep_timer_mode = mode;
+	w_sleep_warned_ = false;
+	w_sleep_timer_until_ = (mode >= 1 && mode <= 4) ? now_seconds() + kMinutes[mode] * 60.0 : 0;
+	w_sleep_status.clear();
+	watch_sleep_update(now_seconds());
+	dirty("w_sleep_status");
+}
+
+void App::watch_sleep_update(double now) {
+	const bool it = settings_.ui_language == "it";
+	std::string status;
+	if (w_sleep_timer_mode == 5) {
+		status = it ? "Fine episodio" : "End of ep";
+	} else if (w_sleep_timer_mode >= 1 && w_sleep_timer_mode <= 4) {
+		const double remaining = w_sleep_timer_until_ - now;
+		if (remaining <= 0) {
+			w_sleep_status.clear();
+			watch_stop(false);  // saves progress first
+			show_toast(it ? "Riproduzione fermata dal timer di spegnimento" : "Playback stopped by sleep timer", 6);
+			return;
+		}
+		if (remaining <= 30 && !w_sleep_warned_) {
+			w_sleep_warned_ = true;
+			show_toast(it ? "Timer spegnimento: arresto tra 30 secondi" : "Sleep timer: stopping in 30 seconds", 6);
+		}
+		status = (it ? "Spegni " : "Sleep ") + std::to_string(int(std::ceil(remaining / 60.0))) + "m";
+	}
+	if (status != w_sleep_status) {
+		w_sleep_status = status;
+		dirty("w_sleep_status");
+	}
 }
 
 std::optional<App::NextEpisodeTarget> App::watch_find_next_episode() const {
@@ -1193,7 +1381,7 @@ void App::watch_next_episode() {
 }
 
 // A completed download stays local, otherwise the detail page picks a
-// matching stream. Direct (R3) starts it without the start/resume dialog.
+// matching stream. Direct play skips the start/resume dialog.
 void App::watch_open_episode(const std::string& id, const std::string& download_id,
                              const std::string& binge, const std::string& addon, bool direct) {
 	if (!download_id.empty()) {
@@ -1215,13 +1403,23 @@ void App::watch_open_episode(const std::string& id, const std::string& download_
 	dirty_all();
 }
 
-// R3 during playback. The episode being left keeps its bookmark, as with Back,
-// and is not marked watched; the next one starts without the dialog.
+bool App::watching_series() const {
+	return watching_ && (w_item_.type == "series" || w_item_.type == "anime" || (!w_offline_ && d_series));
+}
+
+void App::offer_next_episode() {
+	if (!watching_series() || launch_visible || menu_visible || next_episode_visible ||
+	    dd_visible || download_relocation_active()) return;
+	const bool it = settings_.ui_language == "it";
+	open_dropdown(it ? "Episodio successivo?" : "Go to next episode?",
+		{it ? "Annulla" : "Cancel", it ? "Episodio successivo" : "Next episode"},
+		0, [this](int selected) { if (selected == 1) watch_skip_to_next_episode(); });
+}
+
+// The episode being left keeps its bookmark, as with Back.
 void App::watch_skip_to_next_episode() {
-	if (!watching_ || launch_visible || next_episode_visible || menu_visible) return;
+	if (!watching_series() || launch_visible || next_episode_visible || menu_visible) return;
 	if (download_relocation_active()) return;
-	const bool series = w_item_.type == "series" || w_item_.type == "anime" || (!w_offline_ && d_series);
-	if (!series) return;
 	const auto target = watch_find_next_episode();
 	if (!target) {
 		show_toast(settings_.ui_language == "it" ? "Nessun episodio successivo" : "No next episode");

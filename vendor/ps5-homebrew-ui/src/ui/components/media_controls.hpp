@@ -30,6 +30,7 @@ enum class MediaCommand : std::uint8_t
     repeat,   // changed: read repeat()
     volume,   // changed: read volume()
     mute,     // changed: read muted()
+    settings,
 };
 
 // The things the focus can be on.
@@ -43,6 +44,7 @@ enum class MediaControl : std::uint8_t
     next,
     repeat,
     volume,
+    settings,
     scrubber,
 };
 
@@ -95,6 +97,8 @@ struct MediaControlsStyle : ComponentStyle
     bool show_repeat = true;
     bool show_skip = true;   // rewind and forward
     bool show_tracks = true; // previous and next
+    bool show_next = false;  // next without previous
+    bool show_settings = false;
     bool show_volume = true;
     bool remaining = true;     // full: the right-hand time counts down ("-3:12")
     bool chapter_marks = true; // ticks over the track at the chapters
@@ -266,7 +270,7 @@ class MediaControls
     gfx::Rect control_rect(MediaControl control) const;
 
   private:
-    static constexpr int kButtons = 8; // every MediaControl but the scrubber
+    static constexpr int kButtons = 9; // every MediaControl but the scrubber
     struct Geometry
     {
         gfx::Rect inner;

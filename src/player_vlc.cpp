@@ -9,6 +9,7 @@
 #include "player_seek.h"
 #include "player_vlc_bridge.h"
 #include "native_memory.h"
+#include "diagnostics_native.h"
 #include "player_vlc_dovi.h"
 #include "growing_file_stream.h"
 #include "torrent/torrent_stream.h"
@@ -65,6 +66,7 @@ size_t align_plane(size_t value) { return (value + kPlaneAlignment - 1) & ~(kPla
 
 struct InputOwner {
     Player::Options options;
+    NetStream::ReconnectState reconnect;
     std::atomic<bool> abort{false}, playing{false}, fatal{false};
     std::atomic<const char*> cancel_reason{"none"};
     std::mutex error_mutex;
@@ -119,8 +121,9 @@ int open_input(InputOwner* owner, const std::string& url, bool custom, void** ou
     } else if (custom && TorrentStream::is_url(url)) {
         input->io = TorrentStream::open_avio(url, &owner->abort, &error);
     } else {
+        const bool main_stream = url == owner->options.url;
         input->io = NetStream::open_avio(url, owner->options.headers, &owner->abort, &error,
-            owner->options.parallel && url == owner->options.url);
+            main_stream ? owner->options.http_connections : 1, main_stream ? &owner->reconnect : nullptr);
     }
     if (!input->io) { owner->report(error, custom); return -1; }
     *size = input->io->seek ? input->io->seek(input->io->opaque, 0, AVSEEK_SIZE) : -1;
@@ -215,6 +218,7 @@ struct Player::Vlc {
     unsigned decoder_recoveries = 0;
     std::atomic<int> buffering_percent{0}, serial{0}, subtitle_serial{0}, wanted_audio{-2}, wanted_subtitle{-1};
     playback_seek::Requests seek_requests;
+    std::atomic<unsigned> seek_retries{0};
     std::atomic<std::uint64_t> active_seek_generation{0};
     std::atomic<double> presented{0}, known_seek{0}, native_position{0};
     std::atomic<uint64_t> decoded{0}, shown{0}, dropped{0};
@@ -225,6 +229,7 @@ struct Player::Vlc {
     bool local = false, metadata_ready = false;
     std::atomic<bool> software_fallback{false};
     int applied_audio = -2, applied_subtitle = -2;
+    int64_t applied_audio_delay = INT64_MIN;
     bool applied_pause = false;
     std::atomic<double> seek_target{0};
     double last_info = 0, last_log = 0, media_start = 0;
@@ -556,7 +561,7 @@ struct Player::Vlc {
         auto& slot = session.slots[index];
         if (slot.phase != Phase::Ready) return;
         if (self.decoder_error || slot.frame.serial != self.serial || !position_known ||
-            (self.seeking && !self.seek_time_seen)) {
+            (self.seeking && (!self.seek_time_seen || std::abs(pts - self.seek_target.load()) >= 1.0))) {
             slot.phase = Phase::Free;
             return;
         }
@@ -791,6 +796,27 @@ struct Player::Vlc {
         for (const auto& track : audio_list) if (track.stream == active_audio) { codecs.push_back(track.label); break; }
         const libvlc_time_t length = libvlc_media_player_get_length(player);
         if (length > 0) parent.duration_ = double(length) / 1000;
+        if (length > 0) {
+            std::vector<Chapter> found;
+            libvlc_chapter_description_t** descs = nullptr;
+            const int n = libvlc_media_player_get_full_chapter_descriptions(player, -1, &descs);
+            if (n > 0 && descs) {
+                const double total = double(length) / 1000;
+                for (int i = 0; i < n; ++i) {
+                    if (!descs[i]) continue;
+                    Chapter chapter;
+                    chapter.start = double(descs[i]->i_time_offset) / 1000.0;
+                    chapter.end = (i + 1 < n && descs[i + 1]) ? double(descs[i + 1]->i_time_offset) / 1000.0 : total;
+                    if (descs[i]->psz_name) chapter.title = descs[i]->psz_name;
+                    found.push_back(std::move(chapter));
+                }
+            }
+            if (descs) libvlc_chapter_descriptions_release(descs, n > 0 ? unsigned(n) : 0);
+            if (!found.empty()) {
+                std::lock_guard lock(parent.chapters_m_);
+                parent.chapters_ = std::move(found);
+            }
+        }
         libvlc_media_stats_t stats{};
         libvlc_media_get_stats(media, &stats);
         decoded_pictures = stats.i_decoded_video;
@@ -883,6 +909,7 @@ struct Player::Vlc {
         metadata_ready = false;
         applied_subtitle = initial_subtitle >= 0 ? initial_subtitle : -2;
         applied_audio = -2;
+        applied_audio_delay = INT64_MIN;
         applied_pause = !parent.paused_.load();
         input.playing = input.fatal = false;
         { std::lock_guard lock(input.error_mutex); input.error.clear(); }
@@ -954,6 +981,22 @@ struct Player::Vlc {
         return start_media(resume);
     }
 
+    void trace_seek(const char* phase, const playback_seek::Target& target) {
+#ifdef PLATFORM_PS5_NATIVE
+        stremio_video_memory_stats memory{};
+        stremio_video_memory_get_stats(&memory);
+        stremio_heap_snapshot(STREMIO_HEAP_SEEK_TRACE);
+        dlog("player/vlc: seek_trace phase=%s generation=%llu target_s=%.3f position_s=%.3f cache=%d decoder_error=%d direct_bytes=%zu mappings=%u retired=%u fallbacks=%llu",
+             phase, (unsigned long long)target.generation, target.seconds,
+             native_position.load(), buffering_percent.load(), decoder_error.load(),
+             memory.direct_bytes, memory.active_mappings, memory.retired_mappings,
+             (unsigned long long)memory.heap_fallbacks);
+#else
+        (void)phase;
+        (void)target;
+#endif
+    }
+
     bool reopen_for_seek(playback_seek::Target target, const char* reason) {
         // VLC cannot process its asynchronous seek controls while our custom
         // input is blocked fetching the previous location. Retire that reader
@@ -963,6 +1006,7 @@ struct Player::Vlc {
         libvlc_media_player_stop(player);
         libvlc_media_release(media); media = nullptr;
         clear_output();
+        trace_seek("after_reopen_teardown", target);
         // Controller repeats may arrive while native audio drains. Reopen
         // only at the newest settled target, never at each intermediate step.
         while (!stop_requested && seek_requests.pending()) {
@@ -1036,11 +1080,16 @@ struct Player::Vlc {
                 libvlc_MediaPlayerEndReached, libvlc_MediaPlayerEncounteredError};
             for (auto type : event_types) libvlc_event_attach(events, type, event, this);
             if (!stop_requested && start_media(input.options.start)) {
+                std::optional<playback_seek::Target> direct_seek;
+                int64_t seek_deadline = 0;
+                int64_t seek_last_picture = 0;
+                constexpr int64_t kSeekTimeoutUs = 15'000'000;
                 while (!stop_requested) {
 #ifdef PLATFORM_PS5
                     if (native_audio_shutdown_failed) { fail(kNativeAudioShutdownError); break; }
 #endif
                     if (const int code = decoder_error.load()) {
+                        if (direct_seek) trace_seek("decoder_error", *direct_seek);
                         if (!recover_decoder(code)) break;
                         continue;
                     }
@@ -1069,7 +1118,7 @@ struct Player::Vlc {
                     }
                     if (input.fatal || native_error) { fail(input.failure()); break; }
                     if (metadata_ready && expects_video && !opened_video &&
-                        (end_reached || rendered_audio_frames >= kAudioWithoutVideoLimit)) {
+                        ((end_reached && !direct_seek) || rendered_audio_frames >= kAudioWithoutVideoLimit)) {
                         // Count PCM actually sent to the audio device, not
                         // elapsed startup time: waiting for peers, a paused
                         // player and an empty audio queue cannot trigger this.
@@ -1077,25 +1126,60 @@ struct Player::Vlc {
                             "audio played for eight seconds without a video picture")) break;
                         continue;
                     }
-                    const auto seek = seek_requests.take_ready(libvlc_clock());
+                    const auto seek_now = libvlc_clock();
+                    const auto seek = seek_requests.take_ready(seek_now);
                     const double target = seek ? seek->seconds : -1;
+                    const bool seek_progressed = !seeking &&
+                        (last_picture_clock > seek_last_picture || (!expects_video && native_position_known));
+                    if (direct_seek && seek_progressed) trace_seek("output_resumed", *direct_seek);
+                    if (seek || seek_progressed) {
+                        direct_seek.reset();
+                        seek_retries = 0;
+                    }
+                    const auto retry_count = seek_retries.load();
+                    const auto retry_interval = kSeekTimeoutUs * (1 << std::min(retry_count, 2u));
+                    if (direct_seek && parent.paused_) seek_deadline = seek_now + retry_interval;
+                    const bool reconnect_wait = input.reconnect.seconds_remaining() != 0;
+                    if (direct_seek && reconnect_wait) seek_deadline = seek_now + retry_interval;
+                    if (direct_seek && !seek_requests.pending() &&
+                        !reconnect_wait && ((end_reached && retry_count == 0) || seek_now >= seek_deadline)) {
+                        ++seek_retries;
+                        trace_seek("timeout_or_end", *direct_seek);
+                        dlog("player/vlc: seek stalled at %.3fs; reopening at %.3fs (retry %u)",
+                             presented.load(), direct_seek->seconds, seek_retries.load());
+                        if (!reopen_for_seek(*direct_seek, "stalled_seek_reopen")) break;
+                        direct_seek = playback_seek::Target{seek_target, active_seek_generation};
+                        seek_last_picture = 0;
+                        seek_deadline = libvlc_clock() + kSeekTimeoutUs * (1 << std::min(retry_count + 1, 2u));
+                        continue;
+                    }
                     if (end_reached) {
-                        parent.state_ = State::Ended;
+                        if (!direct_seek && !seek_requests.pending()) parent.state_ = State::Ended;
                         if (target >= 0) {
                             dlog("player/vlc: seek_apply branch=ended_reopen current_s=%.9g target_s=%.9g",
                                 presented.load(), target);
                             if (!reopen_for_seek(*seek, "ended_seek_reopen")) break;
                         }
-                    } else if (target >= 0 && (input.options.growing_download || TorrentStream::is_url(input.options.url))) {
+                    } else if (target >= 0 && (input.options.growing_download || TorrentStream::is_url(input.options.url) ||
+                               ((input.options.url.starts_with("http://") || input.options.url.starts_with("https://")) &&
+                                presented.load() - target >= 300))) {
                         const bool torrent = TorrentStream::is_url(input.options.url);
+                        const bool http_rewind = !torrent && !input.options.growing_download;
                         dlog("player/vlc: seek_apply branch=%s current_s=%.9g target_s=%.9g",
-                            torrent ? "torrent_reopen" : "growing_reopen",
+                            torrent ? "torrent_reopen" : http_rewind ? "http_rewind_reopen" : "growing_reopen",
                             presented.load(), target);
                         // A demuxer blocked in a growing-file read cannot
                         // service an asynchronous seek. Cancel that reader
                         // and reopen the same held file at the proven point.
-                        if (!reopen_for_seek(*seek, torrent ? "torrent_seek_reopen" : "growing_seek_reopen")) break;
+                        if (!reopen_for_seek(*seek, torrent ? "torrent_seek_reopen" :
+                                               http_rewind ? "http_rewind_reopen" : "growing_seek_reopen")) break;
+                        if (http_rewind) {
+                            direct_seek = playback_seek::Target{seek_target, active_seek_generation};
+                            seek_last_picture = 0;
+                            seek_deadline = libvlc_clock() + kSeekTimeoutUs;
+                        }
                     } else if (target >= 0 && libvlc_media_player_is_seekable(player)) {
+                        trace_seek("before_direct_seek", *seek);
                         dlog("player/vlc: seek_apply branch=direct current_s=%.9g target_s=%.9g",
                             presented.load(), target);
                         seek_target = target;
@@ -1105,6 +1189,9 @@ struct Player::Vlc {
                         native_position_known = false;
                         clear_output();
                         active_seek_generation = seek->generation;
+                        direct_seek = seek;
+                        seek_last_picture = last_picture_clock;
+                        seek_deadline = seek_now + kSeekTimeoutUs;
                         libvlc_media_player_set_time(player, libvlc_time_t(target * 1000));
                     } else if (target >= 0) {
                         dlog("player/vlc: seek_apply branch=not_seekable current_s=%.9g target_s=%.9g",
@@ -1132,7 +1219,13 @@ struct Player::Vlc {
                     }
                     const int audio_track = wanted_audio;
                     if (audio_track >= -1 && applied_audio != audio_track && native_playing &&
-                        libvlc_audio_set_track(player, audio_track) == 0) applied_audio = audio_track;
+                        libvlc_audio_set_track(player, audio_track) == 0) {
+                        applied_audio = audio_track;
+                        applied_audio_delay = INT64_MIN; // re-apply after a track switch
+                    }
+                    const int64_t audio_delay = parent.audio_delay();
+                    if (native_playing && applied_audio_delay != audio_delay &&
+                        libvlc_audio_set_delay(player, audio_delay) == 0) applied_audio_delay = audio_delay;
                     const int subtitle_track = wanted_subtitle;
                     if (applied_subtitle != subtitle_track && native_playing &&
                         libvlc_video_set_spu(player, subtitle_track) == 0) {
@@ -1190,6 +1283,7 @@ void Player::open(const Options& options) {
     opts_.progressive_resume_limit = std::max(0.0, opts_.progressive_resume_limit);
     if (progressive_download()) opts_.start = std::min(opts_.start, opts_.progressive_resume_limit);
     duration_ = 0; paused_ = false; too_heavy_ = false; audio_stream_ = -1;
+    { std::lock_guard lock(chapters_m_); chapters_.clear(); }
     hardware_failed = false;
     dolby_vision_profile = 0;
     vlc_ = std::make_unique<Vlc>(*this);
@@ -1219,6 +1313,11 @@ void Player::set_paused(bool paused) {
         vlc_->set_clock_running(!paused && vlc_->native_playing && vlc_->buffering_percent >= 100);
         if (!paused) vlc_->last_progress_clock = libvlc_clock();
     }
+}
+
+unsigned Player::seek_retry_attempt() const { return vlc_ ? vlc_->seek_retries.load() : 0; }
+unsigned Player::reconnect_wait_seconds() const {
+    return vlc_ ? vlc_->input.reconnect.seconds_remaining() : 0;
 }
 
 bool Player::buffering(int* percent) const {
@@ -1279,6 +1378,10 @@ std::vector<Player::Track> Player::audio_tracks() const {
     if (!vlc_) return {};
     std::lock_guard lock(vlc_->info_mutex);
     return vlc_->audio_tracks;
+}
+std::vector<Player::Chapter> Player::chapters() const {
+    std::lock_guard lock(chapters_m_);
+    return chapters_;
 }
 std::vector<Player::Track> Player::subtitle_tracks() const {
     if (!vlc_) return {};

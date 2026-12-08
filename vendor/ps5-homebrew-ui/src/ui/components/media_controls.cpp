@@ -268,8 +268,11 @@ bool MediaControls::shown(MediaControl control) const
     case MediaControl::repeat:
         return style.show_repeat;
     case MediaControl::previous:
-    case MediaControl::next:
         return style.show_tracks;
+    case MediaControl::next:
+        return style.show_tracks || style.show_next;
+    case MediaControl::settings:
+        return style.show_settings;
     case MediaControl::rewind:
     case MediaControl::forward:
         return style.show_skip;
@@ -287,11 +290,11 @@ int MediaControls::stops(MediaControl *out) const
 {
     constexpr MediaControl kFull[kButtons] = {
         MediaControl::shuffle, MediaControl::previous, MediaControl::rewind, MediaControl::play,
-        MediaControl::forward, MediaControl::next,     MediaControl::repeat, MediaControl::volume,
+        MediaControl::forward, MediaControl::next,     MediaControl::repeat, MediaControl::settings, MediaControl::volume,
     };
     constexpr MediaControl kCompact[kButtons] = {
         MediaControl::previous, MediaControl::rewind,  MediaControl::play,   MediaControl::forward,
-        MediaControl::next,     MediaControl::shuffle, MediaControl::repeat, MediaControl::volume,
+        MediaControl::next,     MediaControl::settings, MediaControl::shuffle, MediaControl::repeat, MediaControl::volume,
     };
     const MediaControl *order = style.layout == MediaLayout::compact ? kCompact : kFull;
     int count = 0;
@@ -561,6 +564,10 @@ Event MediaControls::activate(MediaControl control, const InputFrame &input, Fee
         adjusting_ = true;
         play_cue(feedback, style, style.sounds.activate, x);
         return Event::none;
+    case MediaControl::settings:
+        command_ = MediaCommand::settings;
+        play_cue(feedback, style, style.sounds.activate, x);
+        return Event::activated;
     case MediaControl::scrubber:
         break;
     }
@@ -835,6 +842,13 @@ void MediaControls::draw_button(Canvas &canvas, Painter &paint, MediaControl con
         break;
     case MediaControl::volume:
         icon_volume(list, cx, cy, k, volume_, muted_, round, ink);
+        break;
+    case MediaControl::settings:
+        for (int i = -1; i <= 1; ++i) {
+            const float y = cy + i * 8.0f * k;
+            list.line(cx - 12.0f * k, y, cx + 12.0f * k, y, 2.2f * k, ink);
+            list.circle(cx + i * 6.0f * k, y, 3.8f * k, ink);
+        }
         break;
     case MediaControl::scrubber:
         break;

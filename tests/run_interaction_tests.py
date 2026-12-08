@@ -41,7 +41,8 @@ header.write_text("#pragma once\n" + "".join(
 obj, executable = output / "test_interactions.o", output / "test_interactions"
 sdl = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "sdl2"], text=True))
 subprocess.run([link[0], "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Wpedantic", "-pthread",
-                "-I" + str(root / "src"), "-I" + str(root / "third_party"), *sdl,
+                "-I" + str(root / "src"), "-I" + str(root / "third_party"),
+                "-I" + str(root / "vendor/ps5-homebrew-ui/src"), *sdl,
                 "-include", str(header), "-c", str(root / "tests/test_interactions.cpp"), "-o", str(obj)], check=True)
 link[link.index(main_object)] = str(obj)
 link[link.index("-o") + 1] = str(executable)

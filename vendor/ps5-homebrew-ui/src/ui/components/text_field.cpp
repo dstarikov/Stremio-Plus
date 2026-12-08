@@ -44,14 +44,6 @@ void drop_last(std::string &text)
         text.pop_back();
 }
 
-void drop_first(std::string &text)
-{
-    std::size_t next = 1;
-    while (next < text.size() && continuation(text[next]))
-        ++next;
-    text.erase(0, next);
-}
-
 // The first code point of a UTF-8 string (0 when it is empty or malformed).
 std::uint32_t first_codepoint(std::string_view text)
 {
@@ -103,7 +95,7 @@ void TextField::set_error(std::string error)
 
 void TextField::set_text(std::string_view text)
 {
-    text_.clear();
+    clear();
     insert(text);
     blink_ = 0.0f;
 }
@@ -113,13 +105,28 @@ int TextField::length() const
     return characters(text_);
 }
 
+bool TextField::move_caret(int direction)
+{
+    if (direction < 0 && caret_ > 0)
+    {
+        do { --caret_; } while (caret_ > 0 && continuation(text_[caret_]));
+    }
+    else if (direction > 0 && caret_ < text_.size())
+    {
+        do { ++caret_; } while (caret_ < text_.size() && continuation(text_[caret_]));
+    }
+    else return false;
+    blink_ = 0.0f;
+    return true;
+}
+
 bool TextField::insert(char c)
 {
     // Control characters have no place in a one-line field; bytes above 127
     // are only meaningful as part of a UTF-8 string.
     if (c < 0x20 || c == 0x7f || full())
         return false;
-    text_.push_back(c);
+    text_.insert(caret_++, 1, c);
     blink_ = 0.0f;
     return true;
 }
@@ -135,7 +142,8 @@ bool TextField::insert(std::string_view utf8)
             ++next;
         if (static_cast<unsigned char>(utf8[at]) >= 0x20 && utf8[at] != 0x7f)
         {
-            text_.append(utf8.substr(at, next - at));
+            text_.insert(caret_, utf8.substr(at, next - at));
+            caret_ += next - at;
             changed = true;
         }
         at = next;
@@ -147,16 +155,16 @@ bool TextField::insert(std::string_view utf8)
 
 bool TextField::backspace()
 {
-    if (text_.empty())
-        return false;
-    drop_last(text_);
-    blink_ = 0.0f;
+    const auto end = caret_;
+    if (!move_caret(-1)) return false;
+    text_.erase(caret_, end - caret_);
     return true;
 }
 
 void TextField::clear()
 {
     text_.clear();
+    caret_ = 0;
     blink_ = 0.0f;
 }
 
@@ -238,17 +246,28 @@ void TextField::update(float dt)
 
 // The text as the field shows it: masked when it is a password, and cut from
 // the front when it is longer than the field, so the caret stays in sight.
-std::string TextField::shown(const Painter &paint, float room, std::string_view mask) const
+std::string TextField::shown(const Painter &paint, float room, std::string_view mask,
+                             std::size_t &caret) const
 {
     std::string display = text_;
+    caret = caret_;
     if (style.password)
     {
         display.clear();
         for (int i = 0, count = length(); i < count; ++i)
             display += mask;
+        caret = characters(std::string_view(text_).substr(0, caret_)) * mask.size();
     }
+    std::size_t first = 0;
+    while (first < caret && paint.body_width(std::string_view(display).substr(first, caret - first), kTextSize) > room)
+    {
+        do { ++first; } while (first < caret && continuation(display[first]));
+    }
+    display.erase(0, first);
+    caret -= first;
     while (!display.empty() && paint.body_width(display, kTextSize) > room)
-        drop_first(display);
+        drop_last(display);
+    caret = std::min(caret, display.size());
     return display;
 }
 
@@ -289,7 +308,8 @@ void TextField::draw(Canvas &canvas) const
     // The mask falls back to an asterisk in faces that have no bullet.
     const gfx::Font *face = body_face(canvas.fonts, theme);
     const bool has_mask = face != nullptr && face->has_glyph(first_codepoint(style.mask));
-    const std::string value = shown(paint, room, has_mask ? std::string_view(style.mask) : "*");
+    std::size_t caret = 0;
+    const std::string value = shown(paint, room, has_mask ? std::string_view(style.mask) : "*", caret);
     const bool lit = style.caret_period <= 0.0f || style.reduced_motion ||
                      std::fmod(blink_, style.caret_period) < style.caret_period * 0.5f;
     Look look;
@@ -301,7 +321,8 @@ void TextField::draw(Canvas &canvas) const
         focus_frame(canvas, theme, field, std::min(theme.radius, 12.0f), focus, true);
         look.focus = 0.0f;
     }
-    paint.field(field, value, active_ && !disabled_ && lit, look);
+    paint.field(field, value, active_ && !disabled_ && lit, look,
+                paint.body_width(std::string_view(value).substr(0, caret), kTextSize));
 
     if (text_.empty() && !placeholder_.empty())
     {

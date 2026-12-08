@@ -92,6 +92,7 @@ class TextField
     }
     // Characters, not bytes.
     int length() const;
+    bool move_caret(int direction);
     bool full() const
     {
         return style.max_length > 0 && length() >= style.max_length;
@@ -130,9 +131,11 @@ class TextField
     void draw(Canvas &canvas) const;
 
   private:
-    std::string shown(const Painter &paint, float room, std::string_view mask) const;
+    std::string shown(const Painter &paint, float room, std::string_view mask,
+                      std::size_t &caret) const;
 
     std::string text_;
+    std::size_t caret_ = 0;
     std::string label_;
     std::string placeholder_;
     std::string helper_;

@@ -376,9 +376,33 @@ std::string stream_type(StreamKind kind) {
 }
 } // namespace
 
+static std::vector<std::string> release_tags(const Stream& stream) {
+    bool dubbed = false, subbed = false, dual = false, multi = false;
+    for (const auto* value : {&stream.name, &stream.description, &stream.filename}) {
+        auto text = ascii_lower(*value);
+        for (char& c : text)
+            if (c == '.' || c == '_' || c == '-') c = ' ';
+        dubbed |= has_word(text, "dubbed") || has_word(text, "[dub]") ||
+                  has_word(text, "english dub") || has_word(text, "eng dub");
+        subbed |= has_word(text, "subbed") || has_word(text, "[sub]") ||
+                  has_word(text, "[subs]") || has_word(text, "multi sub") ||
+                  has_word(text, "multi subs") || has_word(text, "multi subtitles") ||
+                  has_word(text, "hardcoded subs") || has_word(text, "softsubs") || has_word(text, "hardsub");
+        dual |= has_word(text, "dual audio");
+        multi |= has_word(text, "multi audio");
+    }
+    std::vector<std::string> tags;
+    if (dubbed) tags.push_back("dubbed");
+    if (multi) tags.push_back("multi_audio");
+    else if (dual) tags.push_back("dual_audio");
+    if (subbed) tags.push_back(dubbed || multi || dual ? "subtitles" : "subbed");
+    return tags;
+}
+
 StreamPresentation stream_presentation(const Stream& stream) {
     StreamPresentation out;
     out.type = stream_type(stream.kind);
+    out.release_tags = release_tags(stream);
     const json& data = field(stream.raw, "streamData"); // AIOStreams' optional structured extension.
     const json& parsed = field(data, "parsedFile");
     const json& service = field(data, "service");

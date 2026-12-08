@@ -21,7 +21,7 @@ extern "C" {
 
 namespace {
 
-const size_t kMaxBuffered = 16u << 20;   // read-ahead
+std::atomic<size_t> g_single_read_ahead{32u << 20};
 const int64_t kSkipWindow = 1 << 20;    // forward seeks shorter than this read on
 const int kRetries = 20;  // slow torrents: keep trying, as the PC app does (Circle stops)
 
@@ -34,7 +34,6 @@ const int kWindowRam128 = 64;
 const int kWindowRam256 = 128;
 const int kWindowDisk = 3072;
 const int64_t kBehindChunks = 8;  // 16 MB kept behind reader for non-interleaved MP4 seeks
-const int kWorkers = 6;
 // A streaming server may still be fetching that part of the torrent: be patient.
 const int kChunkAttempts = 20;
 const double kSpeedLogEvery = 30;
@@ -124,9 +123,22 @@ NetStream::CacheFile::~CacheFile() {
 	if (!path.empty()) remove(path.c_str());
 }
 
+static int64_t reconnect_clock_ms() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+unsigned NetStream::ReconnectState::seconds_remaining() const {
+	const auto remaining = retry_at_ms.load() - reconnect_clock_ms();
+	return remaining > 0 ? unsigned((remaining + 999) / 1000) : 0;
+}
+
 NetStream::NetStream(const std::string& url, const std::vector<std::string>& headers, const std::atomic<bool>* abort,
-                     bool parallel)
-    : url_(url), headers_(headers), abort_(abort), parallel_wanted_(parallel) {}
+                     int connections, ReconnectState* reconnect)
+    : connections_(std::clamp(connections, 1, 6)),
+      single_read_ahead_(g_single_read_ahead.load(std::memory_order_relaxed)),
+      url_(url), reconnect_(reconnect ? reconnect : &local_reconnect_),
+      headers_(headers), abort_(abort) {}
 
 NetStream::~NetStream() {
 	{
@@ -153,6 +165,10 @@ void NetStream::set_cache_mode(CacheMode mode) {
 	g_cache_mode.store(v, std::memory_order_relaxed);
 }
 
+void NetStream::set_single_read_ahead(int mib) {
+	g_single_read_ahead.store(size_t(std::clamp(mib, 16, 128)) << 20, std::memory_order_relaxed);
+}
+
 NetStream::CacheMode NetStream::cache_mode() {
 	return static_cast<CacheMode>(g_cache_mode.load(std::memory_order_relaxed));
 }
@@ -171,7 +187,7 @@ void NetStream::log_speed(int64_t bytes) {  // m_ held
 			if (s.index != idx + ahead || s.state != 2) break;
 			ahead++;
 		}
-		dlog("net: %.2f MB/s over %d connections, %lld MB downloaded ahead of the player%s", rate, kWorkers,
+		dlog("net: %.2f MB/s over %d connections, %lld MB downloaded ahead of the player%s", rate, connections_,
 		     (long long)(ahead * (kChunk >> 20)), cache_ ? "" : " (in memory)");
 	} else {
 		dlog("net: %.2f MB/s over one connection", rate);
@@ -195,7 +211,7 @@ bool NetStream::start() {
 		cv_.wait_for(lock, std::chrono::milliseconds(100));
 	}
 	// A big file from a server that takes byte ranges: several connections.
-	if (error_.empty() && parallel_wanted_ && size_ >= kParallelMin && status_ == 206) start_parallel();
+	if (error_.empty() && connections_ > 1 && size_ >= kParallelMin && status_ == 206) start_parallel();
 	return error_.empty();
 }
 
@@ -229,16 +245,17 @@ void NetStream::start_parallel() {  // m_ held
 		}
 	}
 	window_atomic_.store(window_, std::memory_order_relaxed);
-	chunks_.assign(size_t(window_), Chunk());
+	chunks_.clear();
+	chunks_.resize(size_t(window_));
 	window_base_ = pos_ / kChunk;
 	window_base_atomic_.store(window_base_, std::memory_order_relaxed);
 	reader_chunk_ = window_base_;
 	par_started_ = now_seconds();
 	par_bytes_ = 0;
 	if (final_url_.empty()) final_url_ = url_;
-	for (int i = 0; i < kWorkers; i++) workers_.emplace_back([this] { worker(); });
+	for (int i = 0; i < connections_; i++) workers_.emplace_back([this] { worker(); });
 	dlog("net: %lld MB file, downloading with %d connections, up to %d MB ahead %s", (long long)(size_ >> 20),
-	     kWorkers, int(window_ * (kChunk >> 20)), cache_ ? "on storage" : "in memory");
+	     connections_, int(window_ * (kChunk >> 20)), cache_ ? "on storage" : "in memory");
 }
 
 // Storage failed (full, or refused): carry on with the read-ahead in memory.
@@ -248,21 +265,24 @@ void NetStream::drop_disk_cache(const char* why, int err) {  // m_ held
 	cache_.reset();
 	window_ = kWindowRam128;
 	window_atomic_.store(window_, std::memory_order_relaxed);
-	chunks_.assign(size_t(window_), Chunk());
+	chunks_.clear();
+	chunks_.resize(size_t(window_));
 	cv_.notify_all();
 }
 
 namespace {
 struct ChunkFetch {
-	std::vector<uint8_t>* data;
+	uint8_t* data;
 	size_t expect;
+	size_t used;
 	std::function<bool()> keep_going;
 };
 size_t chunk_data(char* p, size_t size, size_t n, void* ud) {
 	auto* f = static_cast<ChunkFetch*>(ud);
 	size_t len = size * n;
-	if (f->data->size() + len > f->expect) return 0;  // more than asked for: not a range answer
-	f->data->insert(f->data->end(), p, p + len);
+	if (len > f->expect - f->used) return 0;  // more than asked for: not a range answer
+	memcpy(f->data + f->used, p, len);
+	f->used += len;
 	return len;
 }
 int chunk_progress(void* ud, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
@@ -272,15 +292,28 @@ int chunk_progress(void* ud, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
 
 void NetStream::worker() {
 	CURL* c = curl_easy_init();  // kept: the connection is reused for the next chunk
+	ChunkBuffer disk_buffer{nullptr, &std::free};
 	std::unique_lock<std::mutex> lock(m_);
-	while (c && !stopped()) {
+	while (c && !stopped() && error_.empty()) {
 		// Prioritize chunks from the reader's current position forward so
 		// playback never waits behind already-passed trailing chunks.
 		double now = now_seconds();
+		if (parallel_probe_active_ || now < parallel_retry_at_) {
+			cv_.wait_for(lock, std::chrono::milliseconds(100));
+			continue;
+		}
 		int64_t last = (size_ - 1) / kChunk;
 		int64_t start = std::clamp(reader_chunk_, window_base_, window_base_ + window_);
+		const bool probe = parallel_failures_ != 0;
+		// During recovery, let the reader's missing chunk try first.
+		int64_t end = std::min(window_base_ + window_, last + 1);
+		if (reader_only_) end = std::min(end, start + 1);
+		else if (probe && start < end) {
+			const Chunk& current = chunks_[size_t(start % window_)];
+			if (current.index != start || current.state != 2) end = start + 1;
+		}
 		int64_t pick = -1;
-		for (int64_t i = start; i < window_base_ + window_ && i <= last; i++) {
+		for (int64_t i = start; i < end; i++) {
 			Chunk& s = chunks_[size_t(i % window_)];
 			if (s.state == 1) continue;  // busy (this chunk, or an old one still finishing)
 			if (s.index == i && s.state == 2) continue;
@@ -294,21 +327,47 @@ void NetStream::worker() {
 		}
 		const int my_window = window_;
 		const size_t si = size_t(pick % window_);
+		auto cf = cache_;
+		Chunk& selected = chunks_[si];
+		auto& buffer = cf ? disk_buffer : selected.data;
+		if (!buffer) buffer.reset(static_cast<uint8_t*>(std::malloc(kChunk)));
+		if (!buffer) {
+			dlog("net: chunk buffer allocation failed bytes=%lld chunk=%lld storage=%d needed=%d",
+			     (long long)kChunk, (long long)pick, int(bool(cf)), int(pick == reader_chunk_));
+			reader_only_ = true;
+			if (pick != reader_chunk_) continue;
+			if (!cf) {
+				// Reclaim an idle slot, preferring data farthest from the reader.
+				Chunk* victim = nullptr;
+				for (auto& chunk : chunks_) {
+					if (chunk.state == 1 || !chunk.data) continue;
+					if (!victim || std::abs(chunk.index - pick) > std::abs(victim->index - pick))
+						victim = &chunk;
+				}
+				if (victim) {
+					buffer = std::move(victim->data);
+					victim->state = 0;
+				}
+			}
+			if (!buffer) {
+				error_ = "Not enough memory to buffer the video";
+				cv_.notify_all();
+				break;
+			}
+		}
+		if (probe) parallel_probe_active_ = true;
+		auto data = std::move(buffer);
 		{
 			Chunk& slot = chunks_[si];
 			if (slot.index != pick) slot.attempts = 0;
 			slot.index = pick;
 			slot.state = 1;
-			slot.data.clear();
 		}
 		int64_t from = pick * kChunk, to = std::min(size_, from + kChunk) - 1;
 		std::string url = final_url_;
-		std::shared_ptr<CacheFile> cf = cache_;
 		lock.unlock();
 
-		std::vector<uint8_t> data;
-		data.reserve(size_t(to - from + 1));
-		ChunkFetch f{&data, size_t(to - from + 1), [this, pick, my_window] {
+		ChunkFetch f{data.get(), size_t(to - from + 1), 0, [this, pick, my_window] {
 			            if (stop_atomic_.load(std::memory_order_relaxed) ||
 			                (abort_ && abort_->load(std::memory_order_relaxed)))
 				            return false;
@@ -349,26 +408,41 @@ void NetStream::worker() {
 		// Write to optional storage cache WITHOUT holding m_ or calling fflush().
 		bool disk_ok = true;
 		int disk_err = 0;
-		if (rc == CURLE_OK && status == 206 && data.size() == size_t(to - from + 1) && cf) {
-			if (!pwrite_all(cf->fd, data.data(), data.size(), off_t(si) * kChunk)) {
+		const bool complete = rc == CURLE_OK && status == 206 && f.used == f.expect;
+		if (complete && cf) {
+			if (!pwrite_all(cf->fd, data.get(), f.used, off_t(si) * kChunk)) {
 				disk_ok = false;
 				disk_err = errno;
 			}
 		}
 
 		lock.lock();
+		if (cf) disk_buffer = std::move(data);
+		if (probe) {
+			parallel_probe_active_ = false;
+			cv_.notify_all();
+		}
 		if (window_ != my_window || chunks_[si].index != pick) continue;  // not ours any more
 		Chunk& slot = chunks_[si];
-		if (rc == CURLE_OK && status == 206 && data.size() == size_t(to - from + 1)) {
+		if (!cf) slot.data = std::move(data);
+		if (pick < window_base_ || pick >= window_base_ + window_) {
+			slot.state = 0;
+			cv_.notify_all();
+			continue;
+		}
+		if (complete) {
+			if (probe) {
+				parallel_failures_ = 0;
+				parallel_retry_at_ = 0;
+			}
 			if (cf && cache_.get() == cf.get()) {
 				if (!disk_ok) {
 					drop_disk_cache("write failed", disk_err);
 					continue;
 				}
-				slot.len = int64_t(data.size());
+				slot.len = int64_t(f.used);
 			} else if (!cache_) {
-				slot.data = std::move(data);
-				slot.len = int64_t(slot.data.size());
+				slot.len = int64_t(f.used);
 			} else {
 				slot.state = 0;
 				continue;
@@ -380,12 +454,24 @@ void NetStream::worker() {
 			slot.state = 0;
 			if (!stopped() && pick >= window_base_ && pick < window_base_ + window_) {
 				slot.attempts++;
-				slot.retry_at = now_seconds() + std::min(8, slot.attempts);
+				const double failed_at = now_seconds();
+				slot.retry_at = failed_at + std::min(8, slot.attempts);
+				if (status == 0 || status == 429 || status >= 500) {
+					// A batch of already-running requests can fail together.
+					// Count the batch once, then back off on failed probes.
+					if (!parallel_failures_ || probe) {
+						parallel_failures_ = std::min(6u, parallel_failures_ + 1);
+						const unsigned delay = std::min(30u, 1u << (parallel_failures_ - 1));
+						parallel_retry_at_ = failed_at + delay;
+						dlog("net: parallel requests cooling down for %u s", delay);
+					}
+				}
 				std::string why = status >= 400 ? "HTTP " + std::to_string(status)
 				                  : errbuf[0]    ? std::string(errbuf)
 				                                 : curl_easy_strerror(rc);
 				dlog("net: chunk %lld: %s (attempt %d)", (long long)pick, why.c_str(), slot.attempts);
-				if (slot.attempts >= kChunkAttempts || (status >= 400 && status < 500)) error_ = why;
+				if (slot.attempts >= kChunkAttempts || (status >= 400 && status < 500 && status != 429))
+					error_ = why;
 			}
 		}
 		cv_.notify_all();
@@ -427,7 +513,7 @@ int NetStream::read_parallel(std::unique_lock<std::mutex>& lock, uint8_t* buf, i
 					continue;  // fetched again, into memory
 				}
 			} else {
-				memcpy(buf, s.data.data() + off, k);
+				memcpy(buf, s.data.get() + off, k);
 			}
 			pos_ += int64_t(k);
 			return int(k);
@@ -456,6 +542,16 @@ void NetStream::run() {
 
 bool NetStream::transfer(int64_t from, int gen) {
 	for (int attempt = 0;; attempt++) {
+		{
+			std::unique_lock<std::mutex> lock(m_);
+			for (;;) {
+				if (stop_ || gen != gen_ || (abort_ && abort_->load())) return true;
+				const auto remaining = reconnect_->retry_at_ms.load() - reconnect_clock_ms();
+				if (remaining <= 0) break;
+				cv_.wait_for(lock, std::chrono::milliseconds(std::min<int64_t>(remaining, 100)));
+			}
+			reconnect_->retry_at_ms = 0;
+		}
 		CURL* c = curl_easy_init();
 		if (!c) {
 			std::lock_guard<std::mutex> lock(m_);
@@ -538,10 +634,17 @@ bool NetStream::transfer(int64_t from, int gen) {
 			return false;
 		}
 		// Dropped connection: carry on from where the data ends.
-		from = pos_ + int64_t(buf_.size() - head_) + discard_;
-		dlog("net: %s -> %s; reconnecting at %lld", url_.c_str(), why.c_str(), (long long)from);
-		cv_.wait_for(lock, std::chrono::seconds(1), [&] { return stop_ || gen != gen_; });
-		if (stop_ || gen != gen_) return true;
+		const int64_t next = pos_ + int64_t(buf_.size() - head_) + discard_;
+		// Repeated failures without new bytes should leave the endpoint time
+		// to recover. A transfer that advances the offset resets the backoff.
+		const auto no_progress_failures = next > from ? 0u : std::min(reconnect_->failures.load() + 1, 6u);
+		reconnect_->failures = no_progress_failures;
+		const unsigned delay = no_progress_failures == 0 ? 1 :
+			std::min(30u, 1u << (no_progress_failures - 1));
+		reconnect_->retry_at_ms = reconnect_clock_ms() + delay * 1000;
+		from = next;
+		dlog("net: %s -> %s; reconnecting at %lld in %u s", url_.c_str(), why.c_str(),
+			(long long)from, delay);
 	}
 }
 
@@ -585,6 +688,7 @@ size_t NetStream::on_data(char* data, size_t size, size_t n, void* self) {
 	std::unique_lock<std::mutex> lock(s->m_);
 	if (s->stop_ || s->cur_gen_ != s->gen_) return 0;  // closed or seeked: abort this transfer
 	if (!s->header_ok_) return size * n;               // a redirect's body
+	if (len) s->reconnect_->failures = 0;
 	if (s->discard_ > 0) {
 		size_t drop = size_t(std::min<int64_t>(s->discard_, int64_t(len)));
 		s->discard_ -= int64_t(drop);
@@ -593,7 +697,7 @@ size_t NetStream::on_data(char* data, size_t size, size_t n, void* self) {
 		if (len == 0) return size * n;
 	}
 	// Read-ahead full: wait for the player to catch up.
-	while (s->buf_.size() - s->head_ >= kMaxBuffered) {
+	while (s->buf_.size() - s->head_ >= s->single_read_ahead_) {
 		if (s->stop_ || s->cur_gen_ != s->gen_ || (s->abort_ && s->abort_->load())) return 0;
 		s->cv_.wait_for(lock, std::chrono::milliseconds(100));
 	}
@@ -676,9 +780,13 @@ int64_t NetStream::seek(int64_t offset, int whence) {
 	else if (whence == SEEK_END && size_ >= 0) target = size_ + offset;
 	else return AVERROR(EINVAL);
 	if (target < 0) return AVERROR(EINVAL);
-	if (parallel_) {  // the next read moves the window there
+	if (parallel_) {
 		pos_ = target;
 		reader_chunk_ = target / kChunk;
+		if (reader_chunk_ < window_base_ || reader_chunk_ >= window_base_ + window_) {
+			window_base_ = reader_chunk_;
+			window_base_atomic_.store(window_base_, std::memory_order_relaxed);
+		}
 		cv_.notify_all();
 		return target;
 	}
@@ -723,8 +831,9 @@ int64_t NetStream::seek(int64_t offset, int whence) {
 // FFmpeg glue
 
 AVIOContext* NetStream::open_avio(const std::string& url, const std::vector<std::string>& headers,
-                                  const std::atomic<bool>* abort, std::string* error, bool parallel) {
-	auto* ns = new NetStream(url, headers, abort, parallel);
+                                  const std::atomic<bool>* abort, std::string* error, int connections,
+                                  ReconnectState* reconnect) {
+	auto* ns = new NetStream(url, headers, abort, connections, reconnect);
 	if (!ns->start()) {
 		if (error) *error = ns->error();
 		delete ns;

@@ -38,12 +38,12 @@ list(FILTER HUI_SOURCES EXCLUDE REGEX "/audio/music\\.cpp$")
 set(STREMIO_SOURCES
     src/main.cpp src/app.cpp src/app_board.cpp src/app_browse.cpp src/app_detail.cpp src/app_preview_meta.cpp
     src/app_settings.cpp src/app_preferences.cpp src/app_watch.cpp src/home_ui.cpp src/download_directory.cpp
-    src/calendar_date.cpp src/controller_ambient.cpp src/ui_language.cpp
-    src/media_remote.cpp src/display_refresh.cpp
+    src/calendar_date.cpp src/skip_segments.cpp src/controller_ambient.cpp src/ui_language.cpp
+    src/media_remote.cpp src/display_refresh.cpp src/samsung_tv.cpp
     src/app_downloads.cpp src/download_manager.cpp src/download_transfer.cpp src/download_text.cpp
     src/growing_file_stream.cpp
     src/artcache.cpp src/bidi.cpp src/http.cpp src/hwdec_ps5.cpp src/player.cpp src/player_yuv.cpp
-    src/netstream.cpp src/stremio.cpp src/stream_presentation.cpp src/subtitles.cpp src/tasks.cpp src/util.cpp
+    src/netstream.cpp src/stremio.cpp src/stream_presentation.cpp src/subtitles.cpp src/tasks.cpp src/util.cpp src/watched_bitfield.cpp
     src/yuv_convert.cpp src/video_gl.cpp src/mpv_shader_runner.cpp src/video_upscaler.cpp src/video_dovi.cpp src/hdr_out.cpp src/diag_server.cpp
     src/texture_cache.cpp src/diagnostics.cpp src/display_output.cpp
     src/torrent/bencode.cpp src/torrent/engine.cpp src/torrent/torrent_stream.cpp

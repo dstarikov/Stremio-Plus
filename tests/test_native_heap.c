@@ -153,6 +153,11 @@ void stremio_diagnostics_allocation_failure(unsigned operation, size_t requested
     }
     errno = EIO; // Simulate an unsuccessful diagnostic write.
 }
+void stremio_diagnostics_allocation_space(size_t requested, size_t heap_free,
+                                         size_t largest_heap_block, size_t largest_direct_extent) {
+    (void)requested; (void)heap_free; (void)largest_heap_block; (void)largest_direct_extent;
+}
+
 void stremio_diagnostics_heap_snapshot(unsigned checkpoint, size_t capacity,
                                       size_t used, size_t available, size_t peak, uintptr_t caller) {
     (void)checkpoint; (void)caller;

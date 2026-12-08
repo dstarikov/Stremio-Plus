@@ -36,6 +36,18 @@ void conventional_labels() {
     expect(p.type == "torrent", "native infoHash remains torrent");
     expect(p.quality == "4K" && p.size == "24.6 GB", "quality and size badges parsed independently");
     expect(p.languages == std::vector<std::string>({"ita", "eng"}), "flags and release tags deduplicate languages");
+    expect(p.release_tags.empty(), "language flags alone do not establish a dub or subtitles");
+    stream.filename = "Episode.01.[English.Dub].mkv";
+    expect(stream_presentation(stream).release_tags == std::vector<std::string>{"dubbed"}, "explicit dub gets its own tag");
+    stream.filename = "Episode.01.[SUB].mkv";
+    expect(stream_presentation(stream).release_tags == std::vector<std::string>{"subbed"}, "explicit subtitle-only label is visible");
+    stream.filename = "Episode.01.[Multi-Audio.Multi-Subs].mkv";
+    expect(stream_presentation(stream).release_tags == std::vector<std::string>({"multi_audio", "subtitles"}),
+           "multi-audio and subtitles get independent badges without asserting a particular dub");
+    stream.filename = "Episode.01.[Dual Audio].[Multi Sub].mkv";
+    expect(stream_presentation(stream).release_tags == std::vector<std::string>({"dual_audio", "subtitles"}),
+           "dual-audio releases can also carry subtitles");
+    stream.filename.clear();
     stream.name = "AIOStreams [RD+]\n1080p";
     stream.kind = StreamKind::Direct;
     p = stream_presentation(stream);

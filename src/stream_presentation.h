@@ -12,6 +12,7 @@ struct StreamPresentation {
     // ISO 639-2 bibliographic aliases, matching Stremio's language helpers.
     // A provider's "multi" marker stays "mul"; it does not invent languages.
     std::vector<std::string> languages;
+    std::vector<std::string> release_tags; // Explicit release labels, independent of language hints.
     int64_t seeders = -1; // Unknown is different from a reported zero.
     std::string type;    // torrent/direct/debrid/external/youtube/usenet/archive/unavailable
     std::string quality;

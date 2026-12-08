@@ -38,6 +38,11 @@ public:
 		int stream = -1;
 		std::string label, lang;
 	};
+	struct Chapter {
+		double start = 0;
+		double end = 0;
+		std::string title;
+	};
 	// PS5 HDMI audio: stereo PCM (the previous behaviour), 5.1 / 7.1 PCM, or the
 	// original Dolby / DTS bitstream for the receiver to decode.
 	struct Options {
@@ -47,7 +52,7 @@ public:
 		std::vector<std::string> audio_langs;  // preferred, ISO 639-2
 		// A direct link (not the streaming server): a big file may be
 		// downloaded over several connections (netstream.h).
-		bool parallel = false;
+		int http_connections = 1;
 		bool audio_passthrough = false;
 		int volume_percent = playback_volume::default_percent;
 		std::shared_ptr<GrowingFilePlayback> growing_download;
@@ -94,6 +99,8 @@ public:
 	bool paused() const { return paused_; }
 	void set_paused(bool p);
 	bool buffering(int* percent = nullptr) const;
+	unsigned seek_retry_attempt() const;
+	unsigned reconnect_wait_seconds() const;
 	bool video_expected() const;
 
 	double position();  // seconds; the seek target while a seek is pending
@@ -105,10 +112,15 @@ public:
 	void seek(double t);
 
 	std::vector<Track> audio_tracks() const;
+	// Container chapters (MKV/MP4), empty when the file has none. Thread-safe.
+	std::vector<Chapter> chapters() const;
 	int audio_stream() const { return audio_stream_.load(); }
 	void select_audio(int stream);
 	void set_volume(int percent) { volume_percent_.store(playback_volume::clamp_percent(percent), std::memory_order_relaxed); }
 	int volume() const { return volume_percent_.load(std::memory_order_relaxed); }
+	// Lip-sync: positive delays audio relative to video (microseconds, like libvlc).
+	void set_audio_delay(int64_t delay_us) { audio_delay_us_.store(delay_us < -5000000 ? -5000000 : delay_us > 5000000 ? 5000000 : delay_us, std::memory_order_relaxed); }
+	int64_t audio_delay() const { return audio_delay_us_.load(std::memory_order_relaxed); }
 	bool audio_passthrough_active() const;
 
 	// Text subtitles inside the file (SRT/ASS/WebVTT/mov_text).
@@ -132,6 +144,9 @@ public:
 private:
 	// Independent of VLC's own callback gain; applied once to decoded PCM.
 	std::atomic<int> volume_percent_{playback_volume::default_percent};
+	mutable std::mutex chapters_m_;
+	std::vector<Chapter> chapters_;
+	std::atomic<int64_t> audio_delay_us_{0};
 #ifdef STREMIO_USE_LIBVLC
 	struct Vlc;
 	std::unique_ptr<Vlc> vlc_;
